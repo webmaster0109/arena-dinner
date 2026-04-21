@@ -1,6 +1,7 @@
 import logging
 import re
 from datetime import timedelta
+from urllib.parse import urlparse, urlunparse
 from django.db import IntegrityError, transaction as db_transaction
 from django.db.models import Exists, OuterRef, Q, Sum
 from django.conf import settings
@@ -78,6 +79,36 @@ def _tx_metadata(
     if extra:
         data.update(extra)
     return data
+
+
+def _ensure_https_url(raw_url: str) -> str:
+    url = (raw_url or "").strip()
+    if not url:
+        return url
+
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return url
+    if parsed.scheme.lower() == "https":
+        return url
+
+    host = (parsed.hostname or "").lower()
+    should_force_https = (
+        str(getattr(settings, "CASHFREE_ENV", "")).upper() == "PRODUCTION"
+        or host in {"localhost", "127.0.0.1", "::1"}
+    )
+    if not should_force_https:
+        return url
+
+    return urlunparse(parsed._replace(scheme="https"))
+
+
+def _cashfree_url_bundle(return_path: str) -> tuple[str, str]:
+    backend_base = _ensure_https_url(getattr(settings, "BACKEND_BASE_URL", ""))
+    app_base = _ensure_https_url(getattr(settings, "APP_BASE_URL", ""))
+    notify_url = f"{backend_base}/api/payments/cashfree/webhook/"
+    return_url = f"{app_base}{return_path}"
+    return notify_url, return_url
 
 
 def _ist_day_window(now=None):
@@ -811,6 +842,8 @@ class PlayerTournamentPaymentOrderView(APIView):
             },
         )
 
+        notify_url, return_url = _cashfree_url_bundle(f"/tournaments/{tournament.id}?payment=return")
+
         try:
             order = service.create_order(
                 amount_rupees=pricing.total_amount,
@@ -819,8 +852,8 @@ class PlayerTournamentPaymentOrderView(APIView):
                 customer_name=user.display_name or user.username or "Player",
                 customer_email=user.email or "no-reply@arenadinner.com",
                 customer_phone=user.phone_number or "9999999999",
-                notify_url=f"{settings.BACKEND_BASE_URL}/api/payments/cashfree/webhook/",
-                return_url=f"{settings.APP_BASE_URL}/tournaments/{tournament.id}?payment=return",
+                notify_url=notify_url,
+                return_url=return_url,
                 order_note=f"Entry fee for {tournament.title}"[:200],
                 notes={
                     "transaction_id": str(pending_tx.id),
@@ -2172,6 +2205,8 @@ class WalletTopupCreateOrderView(APIView):
             },
         )
 
+        notify_url, return_url = _cashfree_url_bundle("/wallet?payment=return")
+
         try:
             order = service.create_order(
                 amount_rupees=pricing.total_amount,
@@ -2180,8 +2215,8 @@ class WalletTopupCreateOrderView(APIView):
                 customer_name=request.user.display_name or request.user.username or "Player",
                 customer_email=request.user.email or "no-reply@arenadinner.com",
                 customer_phone=request.user.phone_number or "9999999999",
-                notify_url=f"{settings.BACKEND_BASE_URL}/api/payments/cashfree/webhook/",
-                return_url=f"{settings.APP_BASE_URL}/wallet?payment=return",
+                notify_url=notify_url,
+                return_url=return_url,
                 order_note="Wallet top-up",
                 notes={
                     "transaction_id": str(tx.id),

@@ -9,7 +9,8 @@ import type {
   Tournament,
 } from '../types/database';
 
-const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://localhost:8000/api').replace(/\/$/, '');
+const configuredApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
+const API_BASE_URL = (configuredApiBase || '/api').replace(/\/$/, '');
 
 const ACCESS_TOKEN_KEY = 'arena_access_token';
 const REFRESH_TOKEN_KEY = 'arena_refresh_token';

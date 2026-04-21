@@ -40,6 +40,7 @@ INSTALLED_APPS = [
     "corsheaders",
     "rest_framework",
     "rest_framework_simplejwt",
+    "django_extensions",
     "accounts",
     "tournaments",
     "referrals",
@@ -88,10 +89,24 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
+# DATABASES = {
+#     "default": {
+#         "ENGINE": "django.db.backends.sqlite3",
+#         "NAME": BASE_DIR / os.getenv("SQLITE_NAME", "db.sqlite3"),
+#     }
+# }
+
 DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / os.getenv("SQLITE_NAME", "db.sqlite3"),
+    'default': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': os.getenv('DB_NAME'),
+        'USER': os.getenv('DB_USER'),
+        'PASSWORD': os.getenv('DB_PASSWORD'),
+        'HOST': os.getenv('DB_HOST'),
+        'PORT': os.getenv('DB_PORT', '5432'),
+        'OPTIONS': {
+            'sslmode': os.getenv('SSL_MODE', 'require'),
+        },
     }
 }
 
@@ -116,14 +131,14 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 CORS_ALLOWED_ORIGINS = [
     origin.strip()
-    for origin in os.getenv("DJANGO_CORS_ALLOWED_ORIGINS", "http://localhost:5173").split(",")
+    for origin in os.getenv("DJANGO_CORS_ALLOWED_ORIGINS", "https://localhost:5173,https://127.0.0.1:5173").split(",")
     if origin.strip()
 ]
 CORS_ALLOW_HEADERS = [*default_headers, "x-device-id"]
 
 CSRF_TRUSTED_ORIGINS = [
     origin.strip()
-    for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:5173").split(",")
+    for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "https://localhost:5173,https://127.0.0.1:5173").split(",")
     if origin.strip()
 ]
 
@@ -145,8 +160,8 @@ SIMPLE_JWT = {
     "SIGNING_KEY": JWT_SIGNING_KEY,
 }
 
-APP_BASE_URL = os.getenv("APP_BASE_URL", "http://localhost:5173").rstrip("/")
-BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "http://localhost:8000").rstrip("/")
+APP_BASE_URL = os.getenv("APP_BASE_URL", "https://localhost:5173").rstrip("/")
+BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "https://localhost:8000").rstrip("/")
 
 # EMAIL_BACKEND = "anymail.backends.resend.EmailBackend"
 # ANYMAIL = {
