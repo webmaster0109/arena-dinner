@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from urllib.parse import parse_qs
+
+from channels.db import database_sync_to_async
+from channels.generic.websocket import AsyncJsonWebsocketConsumer
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+from rest_framework_simplejwt.tokens import AccessToken
+
+from accounts.models import User
+
+
+class SupportTicketConsumer(AsyncJsonWebsocketConsumer):
+    async def connect(self):
+        token = self._extract_token()
+        if not token:
+            await self.close(code=4001)
+            return
+
+        user = await self._authenticate(token)
+        if user is None:
+            await self.close(code=4001)
+            return
+
+        self.user = user
+        self.user_group = f"support_user_{user.id}"
+        await self.channel_layer.group_add(self.user_group, self.channel_name)
+        if user.role == User.Role.ADMIN:
+            await self.channel_layer.group_add("support_admin", self.channel_name)
+
+        await self.accept()
+
+    async def disconnect(self, close_code):
+        _ = close_code
+        if hasattr(self, "user_group"):
+            await self.channel_layer.group_discard(self.user_group, self.channel_name)
+        if getattr(self, "user", None) and self.user.role == User.Role.ADMIN:
+            await self.channel_layer.group_discard("support_admin", self.channel_name)
+
+    async def receive_json(self, content, **kwargs):
+        _ = content
+        _ = kwargs
+        # One-way push channel for ticket updates.
+
+    async def support_event(self, event):
+        await self.send_json(event["data"])
+
+    def _extract_token(self) -> str | None:
+        query = parse_qs(self.scope.get("query_string", b"").decode("utf-8"))
+        token = query.get("token", [None])[0]
+        if token:
+            return token
+
+        headers = dict(self.scope.get("headers", []))
+        auth_header = headers.get(b"authorization", b"").decode("utf-8")
+        if auth_header.lower().startswith("bearer "):
+            return auth_header.split(" ", 1)[1].strip()
+        return None
+
+    @database_sync_to_async
+    def _authenticate(self, token: str) -> User | None:
+        try:
+            access = AccessToken(token)
+            user_id = access.get("user_id")
+            if not user_id:
+                return None
+            return User.objects.filter(id=user_id).first()
+        except (InvalidToken, TokenError):
+            return None

@@ -1,0 +1,93 @@
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
+import { authApi, hasStoredSession, type AuthPayload } from '../lib/api';
+import type { Profile } from '../types/database';
+
+interface SessionUser {
+  id: string;
+  email: string;
+}
+
+interface AuthContextValue {
+  user: SessionUser | null;
+  profile: Profile | null;
+  loading: boolean;
+  signIn: (email: string, password: string) => Promise<AuthPayload>;
+  signOut: () => Promise<void>;
+  refreshProfile: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const applySession = (session: AuthPayload) => {
+    setUser(session.user);
+    setProfile(session.profile);
+  };
+
+  const refreshProfile = async () => {
+    if (!hasStoredSession()) return;
+    const session = await authApi.me();
+    applySession(session);
+  };
+
+  useEffect(() => {
+    let active = true;
+
+    const bootstrap = async () => {
+      try {
+        if (!hasStoredSession()) {
+          return;
+        }
+
+        const session = await authApi.me();
+        if (active) {
+          applySession(session);
+        }
+      } catch {
+        if (active) {
+          setUser(null);
+          setProfile(null);
+        }
+      } finally {
+        if (active) {
+          setLoading(false);
+        }
+      }
+    };
+
+    bootstrap();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const signIn = async (email: string, password: string) => {
+    const session = await authApi.login(email, password);
+    applySession(session);
+    return session;
+  };
+
+  const signOut = async () => {
+    await authApi.logout();
+    setUser(null);
+    setProfile(null);
+  };
+
+  return (
+    <AuthContext.Provider value={{ user, profile, loading, signIn, signOut, refreshProfile }}>
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used within AuthProvider');
+  return ctx;
+}

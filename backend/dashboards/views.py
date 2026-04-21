@@ -1,0 +1,3912 @@
+import logging
+import re
+from datetime import timedelta
+from django.db import IntegrityError, transaction as db_transaction
+from django.db.models import Exists, OuterRef, Q, Sum
+from django.conf import settings
+from django.utils import timezone
+from django.utils.text import slugify
+from rest_framework import permissions, serializers, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from accounts.models import User
+from accounts.wallets import WalletError, credit_wallet, debit_wallet
+from config.email_events import (
+    send_entry_fee_paid_email,
+    send_low_balance_alert_email,
+    send_payout_failed_email,
+    send_payout_initiated_email,
+    send_payout_success_email,
+    send_refund_initiated_email,
+    send_tournament_registration_confirmed_email,
+)
+from payments.invoicing import calculate_payment_pricing, generate_and_send_invoice_for_transaction
+from payments.services import (
+    CashfreePayoutError,
+    CashfreeServiceError,
+    get_cashfree_payout_service,
+    get_cashfree_service,
+)
+from tournaments.models import (
+    Notification,
+    Registration,
+    Team,
+    TeamJoinInvitation,
+    TeamJoinRequest,
+    TeamMember,
+    Tenant,
+    Tournament,
+    Transaction,
+    WithdrawalAuditLog,
+    WithdrawalRequest,
+)
+from tournaments.serializers import TournamentSerializer, WithdrawalRequestSerializer
+from .models import CaptaincyRequest, PlatformSetting
+
+TEAM_MIN_MEMBERS = 2
+TEAM_MAX_MEMBERS = 5
+WITHDRAW_MIN_AMOUNT = 30000
+WITHDRAW_MAX_AMOUNT = 1_000_000
+WITHDRAW_MAX_DAILY_AMOUNT = 1_000_000
+WITHDRAW_MAX_DAILY_ATTEMPTS = 3
+TEAM_PREFETCH_FIELDS = [
+    "members__user",
+    "invitations__invited_user",
+    "invitations__invited_by",
+    "invitations__team",
+    "join_requests__player",
+    "join_requests__reviewed_by",
+    "join_requests__team",
+]
+logger = logging.getLogger(__name__)
+UPI_REGEX = re.compile(r"^[A-Za-z0-9.\-_]{2,}@[A-Za-z]{2,}$")
+IFSC_REGEX = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
+
+
+def tournament_schedule_label(tournament: Tournament) -> str:
+    if not tournament.start_date:
+        return "To be announced"
+    return timezone.localtime(tournament.start_date).strftime("%d %b %Y, %I:%M %p")
+
+
+def _tx_metadata(
+    existing: dict | None = None,
+    extra: dict | None = None,
+) -> dict:
+    data = dict(existing or {})
+    if extra:
+        data.update(extra)
+    return data
+
+
+def _ist_day_window(now=None):
+    local_now = timezone.localtime(now or timezone.now())
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = day_start + timedelta(days=1)
+    return day_start, day_end
+
+
+def _withdrawal_usage_snapshot(user: User, *, for_update: bool = False):
+    day_start, day_end = _ist_day_window()
+    queryset = WithdrawalRequest.objects.filter(
+        user=user,
+        requested_at__gte=day_start,
+        requested_at__lt=day_end,
+    )
+    if for_update:
+        queryset = queryset.select_for_update()
+    requests = list(queryset)
+    attempts_used = len(requests)
+    used_amount = sum(
+        int(item.amount or 0)
+        for item in requests
+        if item.status in {WithdrawalRequest.Status.PENDING, WithdrawalRequest.Status.APPROVED}
+    )
+    pending_exists = any(item.status == WithdrawalRequest.Status.PENDING for item in requests)
+    remaining_amount = max(0, WITHDRAW_MAX_DAILY_AMOUNT - used_amount)
+    remaining_attempts = max(0, WITHDRAW_MAX_DAILY_ATTEMPTS - attempts_used)
+    return {
+        "used_amount": used_amount,
+        "remaining_amount": remaining_amount,
+        "attempts_used": attempts_used,
+        "remaining_attempts": remaining_attempts,
+        "pending_exists": pending_exists,
+    }
+
+
+def _withdrawal_limits_payload(snapshot: dict):
+    return {
+        "min_per_request": WITHDRAW_MIN_AMOUNT,
+        "max_per_request": WITHDRAW_MAX_AMOUNT,
+        "max_daily_amount": WITHDRAW_MAX_DAILY_AMOUNT,
+        "max_daily_attempts": WITHDRAW_MAX_DAILY_ATTEMPTS,
+        "used_today": int(snapshot["used_amount"]),
+        "remaining_today": int(snapshot["remaining_amount"]),
+        "attempts_used_today": int(snapshot["attempts_used"]),
+        "remaining_attempts_today": int(snapshot["remaining_attempts"]),
+        "has_pending_request": bool(snapshot["pending_exists"]),
+    }
+
+
+def _mask_account_number(value: str) -> str:
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    if len(value) <= 4:
+        return value
+    return ("*" * (len(value) - 4)) + value[-4:]
+
+
+def _mask_upi_id(value: str) -> str:
+    value = str(value or "").strip()
+    if "@" not in value:
+        return value
+    local, domain = value.split("@", 1)
+    if len(local) <= 2:
+        masked_local = local[0] + "*" if len(local) == 2 else "*"
+    else:
+        masked_local = local[:2] + ("*" * (len(local) - 2))
+    return f"{masked_local}@{domain}"
+
+
+class IsAdminRole(permissions.BasePermission):
+    def has_permission(self, request, _view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role == "admin"
+        )
+
+
+class IsOrganizerOrAdminRole(permissions.BasePermission):
+    def has_permission(self, request, _view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role in {"organizer", "admin"}
+        )
+
+
+class IsPlayerOrCaptainRole(permissions.BasePermission):
+    def has_permission(self, request, _view):
+        return bool(
+            request.user
+            and request.user.is_authenticated
+            and request.user.role in {"player", "captain"}
+        )
+
+
+def get_user_team_ids(user):
+    member_team_ids = TeamMember.objects.filter(user=user).values_list("team_id", flat=True)
+    captain_team_ids = Team.objects.filter(captain=user).values_list("id", flat=True)
+    return list(set(list(member_team_ids) + list(captain_team_ids)))
+
+
+def serialize_team_invitation(invitation: TeamJoinInvitation):
+    return {
+        "id": str(invitation.id),
+        "team_id": str(invitation.team_id),
+        "team_name": invitation.team.name,
+        "team_tag": invitation.team.tag,
+        "team_logo_url": invitation.team.logo_url,
+        "invited_user_id": str(invitation.invited_user_id),
+        "invited_user_username": invitation.invited_user.username,
+        "invited_user_email": invitation.invited_user.email,
+        "invited_user_avatar_url": invitation.invited_user.avatar_url,
+        "invited_by_id": str(invitation.invited_by_id),
+        "invited_by_username": invitation.invited_by.username,
+        "in_game_name": invitation.in_game_name,
+        "message": invitation.message,
+        "status": invitation.status,
+        "responded_at": invitation.responded_at,
+        "created_at": invitation.created_at,
+        "updated_at": invitation.updated_at,
+    }
+
+
+def serialize_team_join_request(join_request: TeamJoinRequest):
+    player = join_request.player
+    return {
+        "id": str(join_request.id),
+        "team_id": str(join_request.team_id),
+        "team_name": join_request.team.name,
+        "team_tag": join_request.team.tag,
+        "team_logo_url": join_request.team.logo_url,
+        "player_id": str(join_request.player_id),
+        "player_username": player.username,
+        "player_email": player.email,
+        "player_avatar_url": player.avatar_url,
+        "player_display_name": player.display_name,
+        "player_bgmi_uid": player.bgmi_uid,
+        "player_ff_uid": player.ff_uid,
+        "player_created_at": player.created_at,
+        "in_game_name": join_request.in_game_name,
+        "message": join_request.message,
+        "status": join_request.status,
+        "reviewed_by_id": str(join_request.reviewed_by_id) if join_request.reviewed_by_id else None,
+        "reviewed_by_username": join_request.reviewed_by.username if join_request.reviewed_by_id else None,
+        "review_note": join_request.review_note,
+        "responded_at": join_request.responded_at,
+        "created_at": join_request.created_at,
+        "updated_at": join_request.updated_at,
+    }
+
+
+def serialize_player_team(team, user):
+    members = [
+        {
+            "id": str(member.user_id),
+            "username": member.user.username,
+            "avatar_url": member.user.avatar_url,
+            "in_game_name": member.in_game_name,
+            "is_captain": member.user_id == team.captain_id,
+        }
+        for member in team.members.all()
+    ]
+    member_count = len(members)
+    pending_invitations = []
+    incoming_join_requests = []
+    if team.captain_id == user.id:
+        pending_invitations = [
+            serialize_team_invitation(invitation)
+            for invitation in team.invitations.all()
+            if invitation.status == TeamJoinInvitation.Status.PENDING
+        ]
+        incoming_join_requests = [
+            serialize_team_join_request(join_request)
+            for join_request in team.join_requests.all()
+            if join_request.status == TeamJoinRequest.Status.PENDING
+        ]
+
+    return {
+        "id": str(team.id),
+        "name": team.name,
+        "tag": team.tag,
+        "logo_url": team.logo_url,
+        "is_captain": team.captain_id == user.id,
+        "captain": {
+            "id": str(team.captain_id),
+            "username": team.captain.username,
+            "avatar_url": team.captain.avatar_url,
+        },
+        "tournament": (
+            {
+                "id": str(team.tournament_id),
+                "title": team.tournament.title,
+                "status": team.tournament.status,
+                "game": team.tournament.game,
+                "start_date": team.tournament.start_date,
+            }
+            if team.tournament is not None
+            else None
+        ),
+        "members": members,
+        "member_count": member_count,
+        "min_members_required": TEAM_MIN_MEMBERS,
+        "max_members_allowed": TEAM_MAX_MEMBERS,
+        "is_ready_for_registration": member_count >= TEAM_MIN_MEMBERS,
+        "pending_invitations": pending_invitations,
+        "incoming_join_requests": incoming_join_requests,
+    }
+
+
+def serialize_captaincy_request(request_obj: CaptaincyRequest):
+    return {
+        "id": str(request_obj.id),
+        "requested_team_name": request_obj.requested_team_name,
+        "requested_team_tag": request_obj.requested_team_tag,
+        "status": request_obj.status,
+        "reviewed_by": str(request_obj.reviewed_by_id) if request_obj.reviewed_by_id else None,
+        "reviewed_at": request_obj.reviewed_at,
+        "created_at": request_obj.created_at,
+        "updated_at": request_obj.updated_at,
+    }
+
+
+def _get_captain_team_for_registration(user: User):
+    return (
+        Team.objects.filter(captain=user)
+        .select_related("captain", "tournament")
+        .prefetch_related(*TEAM_PREFETCH_FIELDS)
+        .first()
+    )
+
+
+def _validate_registration_preconditions(*, user: User, tournament: Tournament, captain_team: Team | None):
+    if tournament.status != Tournament.Status.OPEN:
+        raise serializers.ValidationError("Tournament registration is closed.")
+    if captain_team is None:
+        raise serializers.ValidationError("Only team captain can register a team. Create a team first.")
+
+    member_count = TeamMember.objects.filter(team=captain_team).count()
+    if member_count < TEAM_MIN_MEMBERS:
+        raise serializers.ValidationError(
+            f"Team must have at least {TEAM_MIN_MEMBERS} players before registration."
+        )
+    if member_count > TEAM_MAX_MEMBERS:
+        raise serializers.ValidationError(f"Team cannot exceed {TEAM_MAX_MEMBERS} players.")
+
+    if Registration.objects.filter(tournament=tournament, team=captain_team).exists():
+        raise serializers.ValidationError("Your team is already registered in this tournament.")
+
+    if Registration.objects.filter(tournament=tournament).count() >= tournament.total_slots:
+        raise serializers.ValidationError("Tournament slots are full.")
+
+
+def _wallet_debit(user: User, *, amount: int, bucket: str = "deposit"):
+    try:
+        delta = debit_wallet(user, amount=amount, bucket=bucket)
+    except WalletError as exc:
+        raise serializers.ValidationError(str(exc)) from exc
+    return delta.total_before, delta.total_after
+
+
+def _wallet_credit(user: User, *, amount: int, bucket: str = "deposit"):
+    try:
+        delta = credit_wallet(user, amount=amount, bucket=bucket)
+    except WalletError as exc:
+        raise serializers.ValidationError(str(exc)) from exc
+    return delta.total_before, delta.total_after
+
+
+class PlayerDashboardView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+
+        team_ids = get_user_team_ids(user)
+
+        active_registrations = Registration.objects.filter(
+            team_id__in=team_ids,
+            tournament__status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING],
+        ).count()
+
+        team_members_count = TeamMember.objects.filter(team_id__in=team_ids).count()
+
+        total_earnings = (
+            Transaction.objects.filter(user=user, type=Transaction.Type.PRIZE_PAYOUT)
+            .aggregate(total=Sum("amount"))
+            .get("total")
+            or 0
+        )
+
+        active_tournaments_qs = Tournament.objects.filter(
+            status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]
+        )[:6]
+        active_tournaments = TournamentSerializer(active_tournaments_qs, many=True).data
+
+        upcoming_obj = Tournament.objects.filter(status=Tournament.Status.ONGOING).first()
+        if upcoming_obj is None:
+            upcoming_obj = Tournament.objects.filter(status=Tournament.Status.OPEN).first()
+
+        upcoming_tournament = (
+            TournamentSerializer(upcoming_obj).data if upcoming_obj is not None else None
+        )
+
+        schedule_qs = Tournament.objects.exclude(start_date=None).order_by("start_date")[:3]
+        schedule = TournamentSerializer(schedule_qs, many=True).data
+
+        first_team = Team.objects.filter(id__in=team_ids).first()
+        roster = []
+        if first_team:
+            roster = [
+                {
+                    "id": str(member.user_id),
+                    "username": member.user.username,
+                    "is_captain": member.user_id == first_team.captain_id,
+                }
+                for member in TeamMember.objects.filter(team=first_team).select_related("user")
+            ]
+
+        return Response(
+            {
+                "stats": {
+                    "active_registrations": active_registrations,
+                    "team_members": team_members_count,
+                    "wallet_balance": int(user.wallet_balance or 0),
+                    "deposit_balance": int(user.deposit_balance or 0),
+                    "winning_balance": int(user.winning_balance or 0),
+                    "total_earnings": total_earnings,
+                },
+                "active_tournaments": active_tournaments,
+                "upcoming_tournament": upcoming_tournament,
+                "schedule": schedule,
+                "team_roster": roster,
+            }
+        )
+
+
+class PlayerTournamentsView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        team_ids = get_user_team_ids(user)
+
+        registrations = (
+            Registration.objects.filter(team_id__in=team_ids)
+            .select_related("team", "tournament")
+            .order_by("-registered_at")
+        )
+
+        registered = [
+            {
+                "registration_id": str(registration.id),
+                "registered_at": registration.registered_at,
+                "payment_status": registration.payment_status,
+                "approval_status": registration.approval_status,
+                "slot_number": registration.slot_number,
+                "team": {
+                    "id": str(registration.team_id),
+                    "name": registration.team.name,
+                    "tag": registration.team.tag,
+                    "logo_url": registration.team.logo_url,
+                },
+                "tournament": TournamentSerializer(registration.tournament).data,
+            }
+            for registration in registrations
+        ]
+
+        registered_tournament_ids = list(
+            registrations.values_list("tournament_id", flat=True).distinct()
+        )
+        discover = Tournament.objects.filter(
+            status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]
+        ).exclude(id__in=registered_tournament_ids)[:8]
+
+        return Response(
+            {
+                "registered": registered,
+                "discover": TournamentSerializer(discover, many=True).data,
+            }
+        )
+
+
+class PlayerTournamentRegistrationView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, tournament_id):
+        user = request.user
+        tournament = Tournament.objects.filter(id=tournament_id).first()
+        if tournament is None:
+            return Response({"detail": "Tournament not found."}, status=status.HTTP_404_NOT_FOUND)
+        captain_team = _get_captain_team_for_registration(user)
+        try:
+            _validate_registration_preconditions(user=user, tournament=tournament, captain_team=captain_team)
+        except serializers.ValidationError as exc:
+            return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
+
+        approval_status = (
+            Registration.ApprovalStatus.APPROVED
+            if tournament.approval_mode == Tournament.ApprovalMode.AUTO
+            else Registration.ApprovalStatus.PENDING
+        )
+        payment_method = str(request.data.get("payment_method", "")).strip().lower()
+        payment_status = Registration.PaymentStatus.PAID
+        payment_tx: Transaction | None = None
+        payment_reference: str | None = None
+        pricing = calculate_payment_pricing(int(tournament.entry_fee or 0))
+
+        if tournament.entry_fee <= 0:
+            payment_method = "free"
+        elif payment_method not in {"wallet", "cashfree"}:
+            return Response(
+                {"detail": "payment_method must be 'wallet' or 'cashfree' for paid tournaments."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            with db_transaction.atomic():
+                payer = User.objects.select_for_update().get(id=user.id)
+                organizer = User.objects.select_for_update().get(id=tournament.organizer_id)
+
+                if tournament.entry_fee > 0 and payment_method == "wallet":
+                    try:
+                        wallet_before, wallet_after = _wallet_debit(payer, amount=pricing.total_amount)
+                    except serializers.ValidationError as exc:
+                        return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
+
+                    payment_tx = Transaction.objects.create(
+                        user=payer,
+                        tournament=tournament,
+                        type=Transaction.Type.ENTRY_FEE,
+                        status=Transaction.Status.SUCCESS,
+                        amount=pricing.total_amount,
+                        description=f"Entry fee paid from wallet for {tournament.title}",
+                        external_reference=f"WALLET-{timezone.now().strftime('%y%m%d%H%M%S')}",
+                        metadata={
+                            "payment_method": "wallet",
+                            "wallet_before": wallet_before,
+                            "wallet_after": wallet_after,
+                            "base_amount": pricing.base_amount,
+                            "fee_percent": str(pricing.fee_percent),
+                            "fee_amount": pricing.fee_amount,
+                            "total_amount": pricing.total_amount,
+                            "currency": "INR",
+                        },
+                    )
+                    payment_reference = payment_tx.external_reference
+
+                if tournament.entry_fee > 0 and payment_method == "cashfree":
+                    tx_id = str(request.data.get("payment_transaction_id") or "").strip()
+                    order_id = str(request.data.get("cashfree_order_id") or "").strip()
+                    if not tx_id:
+                        return Response(
+                            {"detail": "payment_transaction_id is required for Cashfree payment."},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+
+                    payment_tx = (
+                        Transaction.objects.select_for_update()
+                        .filter(
+                            id=tx_id,
+                            user=payer,
+                            tournament=tournament,
+                            type=Transaction.Type.ENTRY_FEE,
+                        )
+                        .first()
+                    )
+                    if payment_tx is None:
+                        return Response({"detail": "Payment transaction not found."}, status=status.HTTP_404_NOT_FOUND)
+                    if payment_tx.status == Transaction.Status.FAILED:
+                        return Response({"detail": "Payment transaction already failed."}, status=status.HTTP_400_BAD_REQUEST)
+
+                    metadata = dict(payment_tx.metadata or {})
+                    expected_order_id = str(metadata.get("cashfree_order_id") or payment_tx.external_reference or "").strip()
+                    payment_id = str(metadata.get("cf_payment_id") or "")
+
+                    if payment_tx.status != Transaction.Status.SUCCESS:
+                        if not order_id:
+                            order_id = expected_order_id
+                        if not order_id:
+                            return Response(
+                                {"detail": "cashfree_order_id is required."},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+                        if expected_order_id and expected_order_id != order_id:
+                            return Response({"detail": "Cashfree order id mismatch."}, status=status.HTTP_400_BAD_REQUEST)
+
+                        service = get_cashfree_service()
+                        if not service.is_configured:
+                            return Response(
+                                {"detail": "Cashfree is not configured on server."},
+                                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            )
+
+                        try:
+                            payments = service.fetch_payments(order_id)
+                        except CashfreeServiceError as exc:
+                            return Response(
+                                {"detail": f"Unable to verify Cashfree payment: {exc}"},
+                                status=status.HTTP_502_BAD_GATEWAY,
+                            )
+
+                        successful = next(
+                            (p for p in payments if str(p.get("payment_status") or "").upper() == "SUCCESS"),
+                            None,
+                        )
+                        if successful is None:
+                            payment_tx.status = Transaction.Status.FAILED
+                            payment_tx.metadata = _tx_metadata(
+                                metadata,
+                                {
+                                    "failure_reason": "No successful Cashfree payment found for order",
+                                    "cashfree_order_id": order_id,
+                                },
+                            )
+                            payment_tx.save(update_fields=["status", "metadata"])
+                            return Response(
+                                {"detail": "Cashfree payment not captured."},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+
+                        paid_amount = float(successful.get("payment_amount") or 0)
+                        payment_id = str(successful.get("cf_payment_id") or "")
+                        expected_total = int(metadata.get("total_amount") or payment_tx.amount or pricing.total_amount)
+
+                        if int(round(paid_amount)) != int(expected_total):
+                            payment_tx.status = Transaction.Status.FAILED
+                            payment_tx.metadata = _tx_metadata(
+                                metadata,
+                                {
+                                    "failure_reason": (
+                                        f"Amount mismatch: expected {expected_total}, got {paid_amount}"
+                                    ),
+                                    "cashfree_order_id": order_id,
+                                    "cf_payment_id": payment_id,
+                                },
+                            )
+                            payment_tx.save(update_fields=["status", "metadata"])
+                            return Response(
+                                {"detail": "Paid amount does not match expected payable amount."},
+                                status=status.HTTP_400_BAD_REQUEST,
+                            )
+
+                        payment_tx.status = Transaction.Status.SUCCESS
+                        payment_tx.external_reference = payment_id or order_id
+                        payment_tx.metadata = _tx_metadata(
+                            metadata,
+                            {
+                                "cashfree_order_id": order_id,
+                                "cf_payment_id": payment_id,
+                                "payment_method": "cashfree",
+                                "base_amount": int(metadata.get("base_amount") or pricing.base_amount),
+                                "fee_percent": str(metadata.get("fee_percent") or pricing.fee_percent),
+                                "fee_amount": int(metadata.get("fee_amount") or pricing.fee_amount),
+                                "total_amount": int(metadata.get("total_amount") or pricing.total_amount),
+                                "currency": str(metadata.get("currency") or "INR"),
+                            },
+                        )
+                        payment_tx.save(update_fields=["status", "external_reference", "metadata"])
+                    else:
+                        if not order_id:
+                            order_id = expected_order_id
+                        payment_tx.external_reference = payment_id or payment_tx.external_reference or order_id
+                        payment_tx.metadata = _tx_metadata(
+                            metadata,
+                            {
+                                "cashfree_order_id": order_id,
+                                "cf_payment_id": payment_id,
+                                "payment_method": "cashfree",
+                                "base_amount": int(metadata.get("base_amount") or pricing.base_amount),
+                                "fee_percent": str(metadata.get("fee_percent") or pricing.fee_percent),
+                                "fee_amount": int(metadata.get("fee_amount") or pricing.fee_amount),
+                                "total_amount": int(metadata.get("total_amount") or pricing.total_amount),
+                                "currency": str(metadata.get("currency") or "INR"),
+                            },
+                        )
+                        payment_tx.save(update_fields=["external_reference", "metadata"])
+
+                    payment_reference = payment_id or order_id
+
+                registration = Registration.objects.create(
+                    tournament=tournament,
+                    team=captain_team,
+                    slot_number=Registration.objects.filter(tournament=tournament).count() + 1,
+                    payment_status=payment_status,
+                    approval_status=approval_status,
+                )
+                captain_team.tournament = tournament
+                captain_team.save(update_fields=["tournament"])
+
+                if tournament.entry_fee > 0:
+                    org_before, org_after = _wallet_credit(organizer, amount=tournament.entry_fee)
+                    Transaction.objects.create(
+                        user=organizer,
+                        tournament=tournament,
+                        type=Transaction.Type.TOURNAMENT_COLLECTION,
+                        status=Transaction.Status.SUCCESS,
+                        amount=tournament.entry_fee,
+                        description=f"Tournament entry collected: {tournament.title}",
+                        external_reference=payment_reference,
+                        metadata={
+                            "registration_id": str(registration.id),
+                            "source_user_id": str(payer.id),
+                            "payment_method": payment_method,
+                            "base_amount": pricing.base_amount,
+                            "fee_percent": str(pricing.fee_percent),
+                            "fee_amount": pricing.fee_amount,
+                            "total_amount": pricing.total_amount,
+                            "wallet_before": org_before,
+                            "wallet_after": org_after,
+                        },
+                    )
+
+                if payment_tx is not None:
+                    payment_tx.metadata = _tx_metadata(
+                        payment_tx.metadata,
+                        {"registration_id": str(registration.id)},
+                    )
+                    payment_tx.save(update_fields=["metadata"])
+
+                approved_count = Registration.objects.filter(
+                    tournament=tournament,
+                    approval_status=Registration.ApprovalStatus.APPROVED,
+                ).count()
+                if tournament.filled_slots != approved_count:
+                    tournament.filled_slots = approved_count
+                    tournament.save(update_fields=["filled_slots", "updated_at"])
+        except serializers.ValidationError as exc:
+            return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
+
+        bracket_url = f"{settings.APP_BASE_URL}/tournaments/{tournament.id}"
+        send_tournament_registration_confirmed_email(
+            user=user,
+            tournament=tournament,
+            team_name=captain_team.name,
+            registration_id=str(registration.id),
+            bracket_url=bracket_url,
+            schedule_label=tournament_schedule_label(tournament),
+            entry_fee=tournament.entry_fee,
+            transaction_id=str(payment_tx.id) if payment_tx else None,
+            payment_reference=payment_reference,
+        )
+
+        if tournament.entry_fee > 0:
+            send_entry_fee_paid_email(
+                user=user,
+                tournament=tournament,
+                amount=tournament.entry_fee,
+                transaction_id=str(payment_tx.id) if payment_tx else "-",
+                payment_reference=payment_reference or "-",
+                fee_amount=pricing.fee_amount,
+                total_amount=pricing.total_amount,
+            )
+
+        invoice_number: str | None = None
+        if payment_tx is not None and payment_tx.status == Transaction.Status.SUCCESS:
+            try:
+                issued_invoice = generate_and_send_invoice_for_transaction(str(payment_tx.id))
+                invoice_number = issued_invoice.invoice_number if issued_invoice else None
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Failed to generate/send invoice for transaction %s: %s", payment_tx.id, exc)
+
+        return Response(
+            {
+                "detail": "Tournament registration confirmed.",
+                "registration_id": str(registration.id),
+                "approval_status": registration.approval_status,
+                "payment_status": registration.payment_status,
+                "payment_method": payment_method,
+                "transaction_id": str(payment_tx.id) if payment_tx else None,
+                "payment_reference": payment_reference,
+                "pricing": {
+                    "base_amount": pricing.base_amount,
+                    "fee_percent": float(pricing.fee_percent),
+                    "fee_amount": pricing.fee_amount,
+                    "total_amount": pricing.total_amount,
+                },
+                "invoice_number": invoice_number,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PlayerTournamentPaymentOrderView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, tournament_id):
+        user = request.user
+        tournament = Tournament.objects.filter(id=tournament_id).first()
+        if tournament is None:
+            return Response({"detail": "Tournament not found."}, status=status.HTTP_404_NOT_FOUND)
+        if tournament.entry_fee <= 0:
+            return Response(
+                {"detail": "This tournament has free entry. No payment order is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        captain_team = _get_captain_team_for_registration(user)
+        try:
+            _validate_registration_preconditions(user=user, tournament=tournament, captain_team=captain_team)
+        except serializers.ValidationError as exc:
+            return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
+
+        service = get_cashfree_service()
+        if not service.is_configured:
+            return Response(
+                {"detail": "Cashfree is not configured on server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        pricing = calculate_payment_pricing(int(tournament.entry_fee or 0))
+
+        pending_tx = Transaction.objects.create(
+            user=user,
+            tournament=tournament,
+            type=Transaction.Type.ENTRY_FEE,
+            status=Transaction.Status.PENDING,
+            amount=pricing.total_amount,
+            description=f"Pending entry payment for {tournament.title}",
+            metadata={
+                "payment_method": "cashfree",
+                "team_id": str(captain_team.id),
+                "purpose": "entry_fee",
+                "base_amount": pricing.base_amount,
+                "fee_percent": str(pricing.fee_percent),
+                "fee_amount": pricing.fee_amount,
+                "total_amount": pricing.total_amount,
+                "currency": "INR",
+            },
+        )
+
+        try:
+            order = service.create_order(
+                amount_rupees=pricing.total_amount,
+                receipt=f"entry_{str(pending_tx.id).replace('-', '')[:28]}",
+                customer_id=str(user.id).replace('-', '')[:40],
+                customer_name=user.display_name or user.username or "Player",
+                customer_email=user.email or "no-reply@arenadinner.com",
+                customer_phone=user.phone_number or "9999999999",
+                notify_url=f"{settings.BACKEND_BASE_URL}/api/payments/cashfree/webhook/",
+                return_url=f"{settings.APP_BASE_URL}/tournaments/{tournament.id}?payment=return",
+                order_note=f"Entry fee for {tournament.title}"[:200],
+                notes={
+                    "transaction_id": str(pending_tx.id),
+                    "user_id": str(user.id),
+                    "tournament_id": str(tournament.id),
+                },
+            )
+        except CashfreeServiceError as exc:
+            pending_tx.status = Transaction.Status.FAILED
+            pending_tx.metadata = _tx_metadata(pending_tx.metadata, {"failure_reason": str(exc)})
+            pending_tx.save(update_fields=["status", "metadata"])
+            return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+        pending_tx.external_reference = order.order_id
+        pending_tx.metadata = _tx_metadata(
+            pending_tx.metadata,
+            {
+                "cashfree_order_id": order.order_id,
+                "cf_order_id": order.cf_order_id,
+                "payment_session_id": order.payment_session_id,
+                "currency": order.order_currency,
+                "order_amount": order.order_amount,
+                "order_status": order.order_status,
+            },
+        )
+        pending_tx.save(update_fields=["external_reference", "metadata"])
+
+        return Response(
+            {
+                "transaction_id": str(pending_tx.id),
+                "order_id": order.order_id,
+                "cf_order_id": order.cf_order_id,
+                "payment_session_id": order.payment_session_id,
+                "amount": order.order_amount,
+                "currency": order.order_currency,
+                "name": PlatformSetting.singleton().website_name or "ArenaDinner",
+                "description": (
+                    f"{tournament.title} entry fee (incl. {pricing.fee_percent}% GST/service fee)"
+                    if pricing.fee_amount > 0
+                    else f"{tournament.title} entry fee"
+                ),
+                "prefill": {
+                    "name": user.display_name or user.username,
+                    "email": user.email,
+                    "contact": user.phone_number or "",
+                },
+                "base_amount": pricing.base_amount,
+                "fee_percent": float(pricing.fee_percent),
+                "fee_amount": pricing.fee_amount,
+                "total_amount": pricing.total_amount,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PlayerTournamentPaymentFailView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, tournament_id):
+        tx_id = str(request.data.get("payment_transaction_id") or "").strip()
+        if not tx_id:
+            return Response({"detail": "payment_transaction_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        payment_tx = (
+            Transaction.objects.filter(
+                id=tx_id,
+                user=request.user,
+                tournament_id=tournament_id,
+                type=Transaction.Type.ENTRY_FEE,
+                status=Transaction.Status.PENDING,
+            )
+            .order_by("-created_at")
+            .first()
+        )
+        if payment_tx is None:
+            return Response({"ok": True, "updated": False})
+
+        reason = str(request.data.get("reason") or "Payment cancelled by user").strip()
+        payment_tx.status = Transaction.Status.FAILED
+        payment_tx.metadata = _tx_metadata(payment_tx.metadata, {"failure_reason": reason})
+        payment_tx.save(update_fields=["status", "metadata"])
+        return Response({"ok": True, "updated": True})
+
+
+class OrganizerRegistrationDecisionView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsOrganizerOrAdminRole]
+
+    def post(self, request, registration_id):
+        registration = (
+            Registration.objects.filter(id=registration_id)
+            .select_related("tournament__organizer", "team__captain")
+            .first()
+        )
+        if registration is None:
+            return Response({"detail": "Registration not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        tournament = registration.tournament
+        if request.user.role == User.Role.ORGANIZER and tournament.organizer_id != request.user.id:
+            return Response({"detail": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
+        approval_status = str(request.data.get("approval_status", "")).strip().lower()
+        if approval_status not in {Registration.ApprovalStatus.APPROVED, Registration.ApprovalStatus.REJECTED}:
+            return Response(
+                {"detail": "approval_status must be 'approved' or 'rejected'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        registration.approval_status = approval_status
+        registration.save(update_fields=["approval_status"])
+
+        approved_count = Registration.objects.filter(
+            tournament=tournament,
+            approval_status=Registration.ApprovalStatus.APPROVED,
+        ).count()
+        if tournament.filled_slots != approved_count:
+            tournament.filled_slots = approved_count
+            tournament.save(update_fields=["filled_slots", "updated_at"])
+
+        if (
+            approval_status == Registration.ApprovalStatus.REJECTED
+            and registration.payment_status == Registration.PaymentStatus.PAID
+            and tournament.entry_fee > 0
+        ):
+            existing_refund = Transaction.objects.filter(
+                user=registration.team.captain,
+                tournament=tournament,
+                type=Transaction.Type.REFUND,
+                description__icontains=str(registration.id),
+            ).exists()
+            if existing_refund:
+                return Response(
+                    {
+                        "detail": "Registration decision updated.",
+                        "registration_id": str(registration.id),
+                        "approval_status": registration.approval_status,
+                        "payment_status": registration.payment_status,
+                    }
+                )
+            with db_transaction.atomic():
+                captain = User.objects.select_for_update().get(id=registration.team.captain_id)
+                organizer = User.objects.select_for_update().get(id=tournament.organizer_id)
+                organizer_available = int(organizer.deposit_balance or 0)
+                if organizer_available < tournament.entry_fee:
+                    send_low_balance_alert_email(
+                        organizer=organizer,
+                        required_amount=tournament.entry_fee,
+                        current_balance=organizer_available,
+                    )
+                    return Response(
+                        {
+                            "detail": (
+                                "Organizer wallet balance is low to process this refund. "
+                                "Low balance alert email sent."
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                org_before, org_after = _wallet_debit(organizer, amount=tournament.entry_fee)
+                cap_before, cap_after = _wallet_credit(captain, amount=tournament.entry_fee)
+
+                Transaction.objects.create(
+                    user=organizer,
+                    tournament=tournament,
+                    type=Transaction.Type.WALLET_DEBIT,
+                    status=Transaction.Status.SUCCESS,
+                    amount=tournament.entry_fee,
+                    description=f"Organizer debit for refund: {tournament.title}",
+                    external_reference=f"RFN-ORG-{timezone.now().strftime('%y%m%d%H%M%S')}",
+                    metadata={
+                        "registration_id": str(registration.id),
+                        "wallet_before": org_before,
+                        "wallet_after": org_after,
+                        "reason": "Team rejected refund",
+                    },
+                )
+
+                transaction = Transaction.objects.create(
+                    user=captain,
+                    tournament=tournament,
+                    type=Transaction.Type.REFUND,
+                    status=Transaction.Status.SUCCESS,
+                    amount=tournament.entry_fee,
+                    description=f"Refund initiated for {tournament.title} (team rejected, registration {registration.id})",
+                    external_reference=f"RFN-{timezone.now().strftime('%y%m%d%H%M%S')}",
+                    metadata={
+                        "registration_id": str(registration.id),
+                        "reason": "Team rejected",
+                        "wallet_before": cap_before,
+                        "wallet_after": cap_after,
+                    },
+                )
+                registration.payment_status = Registration.PaymentStatus.REFUNDED
+                registration.save(update_fields=["payment_status"])
+
+            send_refund_initiated_email(
+                user=registration.team.captain,
+                tournament=tournament,
+                amount=tournament.entry_fee,
+                transaction_id=str(transaction.id),
+                reason="Team registration was rejected.",
+            )
+
+        return Response(
+            {
+                "detail": "Registration decision updated.",
+                "registration_id": str(registration.id),
+                "approval_status": registration.approval_status,
+                "payment_status": registration.payment_status,
+            }
+        )
+
+
+class PlayerTeamsView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def get(self, request):
+        user = request.user
+        teams = (
+            Team.objects.filter(Q(captain=user) | Q(members__user=user))
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .distinct()
+        )
+
+        payload = [serialize_player_team(team, user) for team in teams]
+        is_already_in_team = Team.objects.filter(captain=user).exists() or TeamMember.objects.filter(user=user).exists()
+        player_can_join_team = user.role == User.Role.PLAYER and not is_already_in_team
+        pending_captaincy_request = (
+            CaptaincyRequest.objects.filter(user=user, status=CaptaincyRequest.Status.PENDING)
+            .order_by("-created_at")
+            .first()
+        )
+
+        can_create_team = (
+            user.role == User.Role.CAPTAIN
+            and not is_already_in_team
+        )
+        can_request_captaincy = (
+            user.role == User.Role.PLAYER
+            and not is_already_in_team
+            and pending_captaincy_request is None
+        )
+        incoming_invitations = TeamJoinInvitation.objects.filter(
+            invited_user=user,
+            status=TeamJoinInvitation.Status.PENDING,
+        ).select_related("team", "invited_user", "invited_by")
+        outgoing_join_requests = TeamJoinRequest.objects.filter(
+            player=user,
+        ).select_related("team", "player", "reviewed_by")[:40]
+
+        return Response(
+            {
+                "teams": payload,
+                "incoming_invitations": [serialize_team_invitation(invitation) for invitation in incoming_invitations],
+                "outgoing_join_requests": [serialize_team_join_request(item) for item in outgoing_join_requests],
+                "can_create_team": can_create_team,
+                "can_request_captaincy": can_request_captaincy,
+                "captain_assignment_required": user.role != User.Role.CAPTAIN,
+                "pending_captaincy_request": (
+                    serialize_captaincy_request(pending_captaincy_request)
+                    if pending_captaincy_request
+                    else None
+                ),
+                "team_constraints": {
+                    "min_members": TEAM_MIN_MEMBERS,
+                    "max_members": TEAM_MAX_MEMBERS,
+                },
+            }
+        )
+
+    def post(self, request):
+        user = request.user
+        name = str(request.data.get("name", "")).strip()
+        tag_raw = request.data.get("tag")
+        tag = str(tag_raw).strip() if tag_raw is not None else ""
+        logo_raw = request.data.get("logo_url")
+        logo_url: str | None = None
+
+        if user.role not in {User.Role.PLAYER, User.Role.CAPTAIN}:
+            return Response(
+                {"detail": "Only player or captain accounts can create/request teams."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not name:
+            return Response({"detail": "Team name is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(name) > 120:
+            return Response(
+                {"detail": "Team name must be at most 120 characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if tag and len(tag) > 24:
+            return Response(
+                {"detail": "Team tag must be at most 24 characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if logo_raw is not None:
+            normalized_logo = str(logo_raw).strip()
+            if normalized_logo:
+                try:
+                    logo_url = serializers.URLField().run_validation(normalized_logo)
+                except serializers.ValidationError:
+                    return Response(
+                        {"detail": "Team logo must be a valid URL."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+        if Team.objects.filter(captain=user).exists():
+            return Response(
+                {"detail": "You already captain a team."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if TeamMember.objects.filter(user=user).exists():
+            return Response(
+                {"detail": "You are already part of a team and cannot create another one."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if user.role == User.Role.PLAYER:
+            existing_request = (
+                CaptaincyRequest.objects.filter(user=user, status=CaptaincyRequest.Status.PENDING)
+                .order_by("-created_at")
+                .first()
+            )
+            if existing_request:
+                existing_request.requested_team_name = name
+                existing_request.requested_team_tag = tag or None
+                existing_request.save(update_fields=["requested_team_name", "requested_team_tag", "updated_at"])
+                return Response(
+                    {
+                        "detail": "Captaincy request is already pending. Updated with your latest team details.",
+                        "captaincy_request": serialize_captaincy_request(existing_request),
+                    },
+                    status=status.HTTP_202_ACCEPTED,
+                )
+
+            captaincy_request = CaptaincyRequest.objects.create(
+                user=user,
+                requested_team_name=name,
+                requested_team_tag=tag or None,
+            )
+            return Response(
+                {
+                    "detail": "Captaincy request submitted. Admin will review it before team creation.",
+                    "captaincy_request": serialize_captaincy_request(captaincy_request),
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        team = Team.objects.create(
+            name=name,
+            tag=tag or None,
+            logo_url=logo_url,
+            captain=user,
+        )
+        TeamMember.objects.create(
+            team=team,
+            user=user,
+            in_game_name=user.username,
+        )
+
+        team = (
+            Team.objects.filter(id=team.id)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+
+        return Response(
+            {"team": serialize_player_team(team, request.user)},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PlayerTeamUpdateSerializer(serializers.Serializer):
+    name = serializers.CharField(required=False, max_length=120, allow_blank=False)
+    tag = serializers.CharField(required=False, max_length=24, allow_blank=True, allow_null=True)
+    logo_url = serializers.URLField(required=False, allow_blank=True, allow_null=True)
+
+
+class PlayerTeamDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def patch(self, request, team_id):
+        team = Team.objects.filter(id=team_id, captain=request.user).first()
+        if team is None:
+            return Response(
+                {"detail": "Team not found or you are not the captain."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        serializer = PlayerTeamUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        validated = serializer.validated_data
+        if not validated:
+            return Response(
+                {"detail": "No team fields provided to update."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        update_fields: list[str] = []
+        if "name" in validated:
+            team.name = validated["name"]
+            update_fields.append("name")
+        if "tag" in validated:
+            team.tag = (validated.get("tag") or "").strip() or None
+            update_fields.append("tag")
+        if "logo_url" in validated:
+            team.logo_url = (validated.get("logo_url") or "").strip() or None
+            update_fields.append("logo_url")
+
+        if update_fields:
+            team.save(update_fields=update_fields)
+
+        updated_team = (
+            Team.objects.filter(id=team.id)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+        return Response(
+            {
+                "detail": "Team updated successfully.",
+                "team": serialize_player_team(updated_team, request.user),
+            }
+        )
+
+
+class PlayerTeamCandidateSearchView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def get(self, request, team_id):
+        from accounts.models import User
+
+        team = Team.objects.filter(id=team_id, captain=request.user).first()
+        if team is None:
+            return Response(
+                {"detail": "Team not found or you are not the captain."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if TeamMember.objects.filter(team=team).count() >= TEAM_MAX_MEMBERS:
+            return Response(
+                {
+                    "results": [],
+                    "detail": f"Team already has maximum {TEAM_MAX_MEMBERS} players.",
+                    "team_full": True,
+                }
+            )
+
+        query = str(request.query_params.get("q", "")).strip()
+        if len(query) < 2:
+            return Response({"results": []})
+
+        users = User.objects.filter(
+            Q(username__icontains=query) | Q(email__icontains=query)
+        ).order_by("username")[:10]
+
+        current_team_member_ids = set(
+            TeamMember.objects.filter(team=team).values_list("user_id", flat=True)
+        )
+        other_team_member_ids = set(
+            TeamMember.objects.exclude(team=team).values_list("user_id", flat=True)
+        )
+        other_team_captain_ids = set(
+            Team.objects.exclude(id=team.id).values_list("captain_id", flat=True)
+        )
+        pending_invitation_user_ids = set(
+            TeamJoinInvitation.objects.filter(
+                team=team,
+                status=TeamJoinInvitation.Status.PENDING,
+            ).values_list("invited_user_id", flat=True)
+        )
+
+        results = []
+        for user in users:
+            if user.id == request.user.id:
+                continue
+
+            eligible = True
+            reason = ""
+
+            if user.role != User.Role.PLAYER:
+                eligible = False
+                reason = "Only player accounts can be invited."
+            elif user.id in current_team_member_ids:
+                eligible = False
+                reason = "User is already in this team."
+            elif user.id in other_team_member_ids or user.id in other_team_captain_ids:
+                eligible = False
+                reason = "User is already in another team."
+            elif user.id in pending_invitation_user_ids:
+                eligible = False
+                reason = "Join invitation already pending for this player."
+
+            results.append(
+                {
+                    "id": str(user.id),
+                    "username": user.username,
+                    "email": user.email,
+                    "avatar_url": user.avatar_url,
+                    "eligible": eligible,
+                    "reason": reason,
+                }
+            )
+
+        return Response({"results": results})
+
+
+class PlayerTeamSearchView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def get(self, request):
+        user = request.user
+        query = str(request.query_params.get("q", "")).strip()
+
+        teams_qs = Team.objects.select_related("captain", "tournament").prefetch_related(*TEAM_PREFETCH_FIELDS).all()
+        if query:
+            teams_qs = teams_qs.filter(
+                Q(name__icontains=query)
+                | Q(tag__icontains=query)
+                | Q(captain__username__icontains=query)
+            )
+        teams = list(teams_qs.order_by("name")[:120])
+
+        is_already_in_team = Team.objects.filter(captain=user).exists() or TeamMember.objects.filter(user=user).exists()
+        player_can_join_team = user.role == User.Role.PLAYER and not is_already_in_team
+        invitation_team_ids = set(
+            TeamJoinInvitation.objects.filter(
+                invited_user=user,
+                status=TeamJoinInvitation.Status.PENDING,
+            ).values_list("team_id", flat=True)
+        )
+
+        join_requests = TeamJoinRequest.objects.filter(player=user, team_id__in=[team.id for team in teams]).order_by("-created_at")
+        latest_by_team: dict[str, TeamJoinRequest] = {}
+        for join_request in join_requests:
+            key = str(join_request.team_id)
+            if key not in latest_by_team:
+                latest_by_team[key] = join_request
+
+        results = []
+        for team in teams:
+            member_count = TeamMember.objects.filter(team=team).count()
+            open_slots = max(0, TEAM_MAX_MEMBERS - member_count)
+            latest_request = latest_by_team.get(str(team.id))
+            has_pending_request = latest_request is not None and latest_request.status == TeamJoinRequest.Status.PENDING
+            has_pending_invitation = team.id in invitation_team_ids
+
+            can_request_join = (
+                player_can_join_team
+                and open_slots > 0
+                and not has_pending_request
+                and not has_pending_invitation
+            )
+
+            results.append(
+                {
+                    "id": str(team.id),
+                    "name": team.name,
+                    "tag": team.tag,
+                    "logo_url": team.logo_url,
+                    "captain": {
+                        "id": str(team.captain_id),
+                        "username": team.captain.username,
+                        "avatar_url": team.captain.avatar_url,
+                        "display_name": team.captain.display_name,
+                    },
+                    "member_count": member_count,
+                    "max_members_allowed": TEAM_MAX_MEMBERS,
+                    "open_slots": open_slots,
+                    "is_full": open_slots <= 0,
+                    "tournament": (
+                        {
+                            "id": str(team.tournament_id),
+                            "title": team.tournament.title,
+                            "status": team.tournament.status,
+                            "game": team.tournament.game,
+                        }
+                        if team.tournament is not None
+                        else None
+                    ),
+                    "can_request_join": can_request_join,
+                    "has_pending_invitation": has_pending_invitation,
+                    "latest_join_request": (
+                        {
+                            "id": str(latest_request.id),
+                            "status": latest_request.status,
+                            "created_at": latest_request.created_at,
+                            "updated_at": latest_request.updated_at,
+                            "review_note": latest_request.review_note,
+                        }
+                        if latest_request is not None
+                        else None
+                    ),
+                }
+            )
+
+        return Response(
+            {
+                "results": results,
+                "team_constraints": {
+                    "min_members": TEAM_MIN_MEMBERS,
+                    "max_members": TEAM_MAX_MEMBERS,
+                },
+                "player_can_join_team": player_can_join_team,
+            }
+        )
+
+
+class PlayerTeamJoinRequestCreateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, team_id):
+        team = Team.objects.filter(id=team_id).select_related("captain", "tournament").first()
+        if team is None:
+            return Response({"detail": "Team not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        player = request.user
+        if player.role != User.Role.PLAYER:
+            return Response(
+                {"detail": "Only player accounts can send join requests."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        if player.id == team.captain_id:
+            return Response(
+                {"detail": "You cannot send join request to your own team."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if Team.objects.filter(captain=player).exists() or TeamMember.objects.filter(user=player).exists():
+            return Response(
+                {"detail": "You are already part of a team. Leave current team before requesting another."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        team_member_count = TeamMember.objects.filter(team=team).count()
+        if team_member_count >= TEAM_MAX_MEMBERS:
+            return Response(
+                {"detail": f"Team already has maximum {TEAM_MAX_MEMBERS} players."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        pending_invitation_exists = TeamJoinInvitation.objects.filter(
+            team=team,
+            invited_user=player,
+            status=TeamJoinInvitation.Status.PENDING,
+        ).exists()
+        if pending_invitation_exists:
+            return Response(
+                {"detail": "Captain has already invited you. Please accept/decline that invitation from My Team page."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        in_game_name = str(request.data.get("in_game_name", "")).strip()
+        message = str(request.data.get("message", "")).strip()
+        if in_game_name and len(in_game_name) > 120:
+            return Response(
+                {"detail": "In-game name must be at most 120 characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if message and len(message) > 255:
+            return Response(
+                {"detail": "Message must be at most 255 characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        existing_pending = TeamJoinRequest.objects.filter(
+            team=team,
+            player=player,
+            status=TeamJoinRequest.Status.PENDING,
+        ).select_related("team", "player", "reviewed_by").first()
+        if existing_pending is not None:
+            return Response(
+                {
+                    "detail": "Join request already pending for this team.",
+                    "join_request": serialize_team_join_request(existing_pending),
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        join_request = TeamJoinRequest.objects.create(
+            team=team,
+            player=player,
+            in_game_name=in_game_name or player.username,
+            message=message or None,
+            status=TeamJoinRequest.Status.PENDING,
+        )
+
+        join_request = TeamJoinRequest.objects.filter(id=join_request.id).select_related("team", "player", "reviewed_by").first()
+        return Response(
+            {
+                "detail": "Join request sent to team captain.",
+                "join_request": serialize_team_join_request(join_request),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class PlayerTeamJoinRequestDecisionSerializer(serializers.Serializer):
+    action = serializers.ChoiceField(choices=["accept", "reject"])
+    review_note = serializers.CharField(required=False, allow_blank=True, max_length=255)
+
+
+class PlayerTeamJoinRequestDecisionView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, team_id, join_request_id):
+        team = Team.objects.filter(id=team_id, captain=request.user).first()
+        if team is None:
+            return Response(
+                {"detail": "Team not found or you are not the captain."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        serializer = PlayerTeamJoinRequestDecisionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        action = serializer.validated_data["action"]
+        review_note = (serializer.validated_data.get("review_note") or "").strip() or None
+        now = timezone.now()
+
+        join_request = TeamJoinRequest.objects.filter(
+            id=join_request_id,
+            team=team,
+            status=TeamJoinRequest.Status.PENDING,
+        ).select_related("player", "team", "reviewed_by").first()
+        if join_request is None:
+            return Response(
+                {"detail": "Join request not found or already processed."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if action == "reject":
+            join_request.status = TeamJoinRequest.Status.REJECTED
+            join_request.reviewed_by = request.user
+            join_request.review_note = review_note
+            join_request.responded_at = now
+            join_request.save(update_fields=["status", "reviewed_by", "review_note", "responded_at", "updated_at"])
+            return Response(
+                {
+                    "detail": "Join request rejected.",
+                    "join_request": serialize_team_join_request(join_request),
+                }
+            )
+
+        with db_transaction.atomic():
+            join_request = TeamJoinRequest.objects.select_for_update().filter(
+                id=join_request_id,
+                team=team,
+                status=TeamJoinRequest.Status.PENDING,
+            ).select_related("player", "team", "reviewed_by").first()
+            if join_request is None:
+                return Response(
+                    {"detail": "Join request is no longer pending."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            player = User.objects.select_for_update().filter(id=join_request.player_id).first()
+            if player is None:
+                join_request.status = TeamJoinRequest.Status.CANCELLED
+                join_request.reviewed_by = request.user
+                join_request.review_note = "Player account not found."
+                join_request.responded_at = now
+                join_request.save(update_fields=["status", "reviewed_by", "review_note", "responded_at", "updated_at"])
+                return Response({"detail": "Player account not found."}, status=status.HTTP_400_BAD_REQUEST)
+
+            if Team.objects.filter(captain=player).exclude(id=team.id).exists():
+                return Response(
+                    {"detail": "Player already captains another team."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if TeamMember.objects.filter(user=player).exclude(team=team).exists():
+                return Response(
+                    {"detail": "Player already belongs to another team."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            existing_membership = TeamMember.objects.filter(team=team, user=player).first()
+            if existing_membership is None:
+                team_member_count = TeamMember.objects.filter(team=team).count()
+                if team_member_count >= TEAM_MAX_MEMBERS:
+                    return Response(
+                        {"detail": f"Team already has maximum {TEAM_MAX_MEMBERS} players."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                TeamMember.objects.create(
+                    team=team,
+                    user=player,
+                    in_game_name=join_request.in_game_name or player.username,
+                )
+
+            join_request.status = TeamJoinRequest.Status.ACCEPTED
+            join_request.reviewed_by = request.user
+            join_request.review_note = review_note
+            join_request.responded_at = now
+            join_request.save(update_fields=["status", "reviewed_by", "review_note", "responded_at", "updated_at"])
+
+            TeamJoinRequest.objects.filter(
+                player=player,
+                status=TeamJoinRequest.Status.PENDING,
+            ).exclude(id=join_request.id).update(
+                status=TeamJoinRequest.Status.REJECTED,
+                reviewed_by=request.user,
+                review_note="Auto-rejected: player joined another team.",
+                responded_at=now,
+                updated_at=now,
+            )
+
+            TeamJoinInvitation.objects.filter(
+                invited_user=player,
+                status=TeamJoinInvitation.Status.PENDING,
+            ).update(
+                status=TeamJoinInvitation.Status.DECLINED,
+                responded_at=now,
+                updated_at=now,
+            )
+
+        team = (
+            Team.objects.filter(id=team.id)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+        join_request = TeamJoinRequest.objects.filter(id=join_request.id).select_related("player", "team", "reviewed_by").first()
+        return Response(
+            {
+                "detail": "Join request accepted and player added to roster.",
+                "team": serialize_player_team(team, request.user),
+                "join_request": serialize_team_join_request(join_request),
+            }
+        )
+
+
+class PlayerTeamMemberCreateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, team_id):
+        from accounts.models import User
+
+        team = (
+            Team.objects.filter(id=team_id, captain=request.user)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+        if team is None:
+            return Response(
+                {"detail": "Team not found or you are not the captain."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        team_member_count = TeamMember.objects.filter(team=team).count()
+        if team_member_count >= TEAM_MAX_MEMBERS:
+            return Response(
+                {"detail": f"Team already has maximum {TEAM_MAX_MEMBERS} players."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        identifier = str(request.data.get("identifier", "")).strip()
+        in_game_name = str(request.data.get("in_game_name", "")).strip()
+
+        if not identifier:
+            return Response(
+                {"detail": "Player username or email is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not in_game_name:
+            return Response(
+                {"detail": "In-game name is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if len(in_game_name) > 120:
+            return Response(
+                {"detail": "In-game name must be at most 120 characters."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        teammate = User.objects.filter(
+            Q(username__iexact=identifier) | Q(email__iexact=identifier)
+        ).first()
+        if teammate is None:
+            return Response(
+                {"detail": "User not found. Player must register on this platform first."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+        if teammate.id == request.user.id:
+            return Response(
+                {"detail": "You are already in your team."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if teammate.role != User.Role.PLAYER:
+            return Response(
+                {"detail": "Only player accounts can be invited as teammates."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        already_member_elsewhere = TeamMember.objects.filter(user=teammate).exclude(team=team).exists()
+        is_captain_elsewhere = Team.objects.filter(captain=teammate).exclude(id=team.id).exists()
+        if already_member_elsewhere or is_captain_elsewhere:
+            return Response(
+                {"detail": "This user is already part of another team."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if TeamMember.objects.filter(team=team, user=teammate).exists():
+            return Response(
+                {"detail": "This user is already in your team."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        invitation = TeamJoinInvitation.objects.filter(
+            team=team,
+            invited_user=teammate,
+            status=TeamJoinInvitation.Status.PENDING,
+        ).select_related("team", "invited_user", "invited_by").first()
+
+        if invitation is None:
+            try:
+                invitation = TeamJoinInvitation.objects.create(
+                    team=team,
+                    invited_user=teammate,
+                    invited_by=request.user,
+                    in_game_name=in_game_name,
+                    status=TeamJoinInvitation.Status.PENDING,
+                )
+            except IntegrityError:
+                invitation = TeamJoinInvitation.objects.filter(
+                    team=team,
+                    invited_user=teammate,
+                    status=TeamJoinInvitation.Status.PENDING,
+                ).select_related("team", "invited_user", "invited_by").first()
+
+        team = (
+            Team.objects.filter(id=team.id)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+
+        return Response(
+            {
+                "detail": "Join invitation sent. Player must accept before joining the roster.",
+                "team": serialize_player_team(team, request.user),
+                "invitation": serialize_team_invitation(invitation),
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+
+class PlayerTeamMemberRemoveView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def delete(self, request, team_id, member_id):
+        team = (
+            Team.objects.filter(id=team_id, captain=request.user)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+        if team is None:
+            return Response(
+                {"detail": "Team not found or you are not the captain."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if str(team.captain_id) == str(member_id):
+            return Response(
+                {"detail": "Captain cannot remove themself from roster."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        membership = TeamMember.objects.select_related("user").filter(team=team, user_id=member_id).first()
+        if membership is None:
+            return Response(
+                {"detail": "Teammate not found in this roster."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        removed_username = membership.user.username
+        membership.delete()
+
+        team = (
+            Team.objects.filter(id=team.id)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+        return Response(
+            {
+                "detail": f"{removed_username} removed from roster.",
+                "team": serialize_player_team(team, request.user),
+            }
+        )
+
+
+class PlayerTeamInvitationRespondSerializer(serializers.Serializer):
+    action = serializers.ChoiceField(choices=["accept", "decline"])
+
+
+class PlayerTeamInvitationRespondView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, invitation_id):
+        serializer = PlayerTeamInvitationRespondSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        action = serializer.validated_data["action"]
+
+        invitation = TeamJoinInvitation.objects.filter(
+            id=invitation_id,
+            invited_user=request.user,
+            status=TeamJoinInvitation.Status.PENDING,
+        ).select_related("team", "invited_user", "invited_by", "team__captain", "team__tournament").first()
+        if invitation is None:
+            return Response(
+                {"detail": "Invitation not found or already responded."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        now = timezone.now()
+        if action == "decline":
+            invitation.status = TeamJoinInvitation.Status.DECLINED
+            invitation.responded_at = now
+            invitation.updated_at = now
+            invitation.save(update_fields=["status", "responded_at", "updated_at"])
+            return Response({"detail": "Invitation declined."})
+
+        with db_transaction.atomic():
+            invitation = TeamJoinInvitation.objects.select_for_update().filter(
+                id=invitation_id,
+                invited_user=request.user,
+                status=TeamJoinInvitation.Status.PENDING,
+            ).select_related("team", "invited_user", "invited_by", "team__captain", "team__tournament").first()
+            if invitation is None:
+                return Response(
+                    {"detail": "Invitation is no longer pending."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            team = Team.objects.select_for_update().filter(id=invitation.team_id).first()
+            if team is None:
+                invitation.status = TeamJoinInvitation.Status.CANCELLED
+                invitation.responded_at = now
+                invitation.updated_at = now
+                invitation.save(update_fields=["status", "responded_at", "updated_at"])
+                return Response({"detail": "Team no longer exists."}, status=status.HTTP_400_BAD_REQUEST)
+
+            user = User.objects.select_for_update().get(id=request.user.id)
+
+            if Team.objects.filter(captain=user).exclude(id=team.id).exists():
+                return Response(
+                    {"detail": "You already captain another team."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if TeamMember.objects.filter(user=user).exclude(team=team).exists():
+                return Response(
+                    {"detail": "You already belong to another team."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            existing_membership = TeamMember.objects.filter(team=team, user=user).first()
+            if existing_membership is None:
+                team_member_count = TeamMember.objects.filter(team=team).count()
+                if team_member_count >= TEAM_MAX_MEMBERS:
+                    return Response(
+                        {"detail": f"Team already has maximum {TEAM_MAX_MEMBERS} players."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                TeamMember.objects.create(
+                    team=team,
+                    user=user,
+                    in_game_name=invitation.in_game_name or user.username,
+                )
+
+            invitation.status = TeamJoinInvitation.Status.ACCEPTED
+            invitation.responded_at = now
+            invitation.updated_at = now
+            invitation.save(update_fields=["status", "responded_at", "updated_at"])
+
+            TeamJoinInvitation.objects.filter(
+                invited_user=user,
+                status=TeamJoinInvitation.Status.PENDING,
+            ).exclude(id=invitation.id).update(
+                status=TeamJoinInvitation.Status.DECLINED,
+                responded_at=now,
+                updated_at=now,
+            )
+
+        team = (
+            Team.objects.filter(id=invitation.team_id)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+        return Response(
+            {
+                "detail": "Invitation accepted. You have joined the team.",
+                "team": serialize_player_team(team, request.user),
+            }
+        )
+
+
+class PlayerTeamLeaveView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, team_id):
+        team = Team.objects.filter(id=team_id).select_related("captain").first()
+        if team is None:
+            return Response({"detail": "Team not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if team.captain_id == request.user.id:
+            return Response(
+                {"detail": "Captain cannot leave the team. Transfer captaincy first."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        membership = TeamMember.objects.filter(team=team, user=request.user).first()
+        if membership is None:
+            return Response({"detail": "You are not a member of this team."}, status=status.HTTP_404_NOT_FOUND)
+
+        membership.delete()
+        return Response({"detail": "You left the team successfully.", "team_id": str(team.id)})
+
+
+class PlayerTeamCaptainTransferView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def post(self, request, team_id):
+        team = (
+            Team.objects.filter(id=team_id, captain=request.user)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+        if team is None:
+            return Response(
+                {"detail": "Team not found or you are not the captain."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        teammate_id = str(request.data.get("teammate_id", "")).strip()
+        if not teammate_id:
+            return Response(
+                {"detail": "teammate_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if teammate_id == str(request.user.id):
+            return Response(
+                {"detail": "Captaincy can only be transferred to another teammate."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        teammate_member = TeamMember.objects.select_related("user").filter(team=team, user_id=teammate_id).first()
+        if teammate_member is None:
+            return Response(
+                {"detail": "Selected user is not a teammate in this team."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        new_captain = teammate_member.user
+        if new_captain.role not in {User.Role.PLAYER, User.Role.CAPTAIN}:
+            return Response(
+                {"detail": "Captaincy can only be transferred to a player teammate."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if Team.objects.filter(captain=new_captain).exclude(id=team.id).exists():
+            return Response(
+                {"detail": "Selected teammate already captains another team."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        previous_captain = request.user
+        team.captain = new_captain
+        team.save(update_fields=["captain"])
+
+        if new_captain.role == User.Role.PLAYER:
+            new_captain.role = User.Role.CAPTAIN
+            new_captain.save(update_fields=["role"])
+
+        if (
+            previous_captain.role == User.Role.CAPTAIN
+            and not Team.objects.filter(captain=previous_captain).exists()
+        ):
+            previous_captain.role = User.Role.PLAYER
+            previous_captain.save(update_fields=["role"])
+
+        team = (
+            Team.objects.filter(id=team.id)
+            .select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .first()
+        )
+
+        return Response(
+            {
+                "detail": "Captaincy transferred successfully.",
+                "team": serialize_player_team(team, request.user),
+            }
+        )
+
+
+class PlayerWalletView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        transaction_qs = (
+            Transaction.objects.filter(user=user).select_related("tournament").order_by("-created_at")
+        )
+        settled_qs = transaction_qs.filter(status=Transaction.Status.SUCCESS)
+
+        prize_total = (
+            settled_qs.filter(type=Transaction.Type.PRIZE_PAYOUT)
+            .aggregate(total=Sum("amount"))
+            .get("total")
+            or 0
+        )
+        entry_total = (
+            settled_qs.filter(type=Transaction.Type.ENTRY_FEE)
+            .aggregate(total=Sum("amount"))
+            .get("total")
+            or 0
+        )
+        deposit_total = (
+            settled_qs.filter(type=Transaction.Type.DEPOSIT)
+            .aggregate(total=Sum("amount"))
+            .get("total")
+            or 0
+        )
+        referral_total = (
+            settled_qs.filter(type=Transaction.Type.REFERRAL_BONUS)
+            .aggregate(total=Sum("amount"))
+            .get("total")
+            or 0
+        )
+
+        transactions = list(transaction_qs[:40])
+        withdrawals = (
+            WithdrawalRequest.objects.filter(user=user)
+            .select_related("processed_by")
+            .order_by("-requested_at")[:40]
+        )
+        withdrawal_snapshot = _withdrawal_usage_snapshot(user)
+
+        winning_history_qs = (
+            settled_qs.filter(type=Transaction.Type.PRIZE_PAYOUT)
+            .select_related("tournament")
+            .order_by("-created_at")[:40]
+        )
+
+        return Response(
+            {
+                "wallet_balance": int(user.wallet_balance or 0),
+                "deposit_balance": int(user.deposit_balance or 0),
+                "winning_balance": int(user.winning_balance or 0),
+                "summary": {
+                    "prize_total": prize_total,
+                    "entry_total": entry_total,
+                    "deposit_total": deposit_total,
+                    "referral_total": referral_total,
+                },
+                "withdrawal_limits": _withdrawal_limits_payload(withdrawal_snapshot),
+                "topup_enabled": bool(get_cashfree_service().is_configured),
+                "withdrawals": WithdrawalRequestSerializer(withdrawals, many=True).data,
+                "winning_history": [
+                    {
+                        "id": str(tx.id),
+                        "amount": tx.amount,
+                        "position": int((tx.metadata or {}).get("position") or 0) or None,
+                        "match_id": (tx.metadata or {}).get("match_id"),
+                        "team_id": (tx.metadata or {}).get("team_id"),
+                        "description": tx.description,
+                        "created_at": tx.created_at,
+                        "tournament": (
+                            {
+                                "id": str(tx.tournament_id),
+                                "title": tx.tournament.title,
+                            }
+                            if tx.tournament is not None
+                            else None
+                        ),
+                    }
+                    for tx in winning_history_qs
+                ],
+                "transactions": [
+                    {
+                        "id": str(transaction.id),
+                        "type": transaction.type,
+                        "status": transaction.status,
+                        "amount": transaction.amount,
+                        "description": transaction.description,
+                        "external_reference": transaction.external_reference,
+                        "metadata": transaction.metadata or {},
+                        "created_at": transaction.created_at,
+                        "tournament": (
+                            {
+                                "id": str(transaction.tournament_id),
+                                "title": transaction.tournament.title,
+                            }
+                            if transaction.tournament is not None
+                            else None
+                        ),
+                    }
+                    for transaction in transactions
+                ],
+            }
+        )
+
+
+class WalletTopupCreateOrderView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        amount_raw = request.data.get("amount")
+        try:
+            amount = int(amount_raw)
+        except (TypeError, ValueError):
+            return Response({"detail": "amount must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if amount <= 0:
+            return Response({"detail": "amount must be greater than 0."}, status=status.HTTP_400_BAD_REQUEST)
+        if amount > 100000:
+            return Response({"detail": "amount exceeds max top-up limit (₹100000)."}, status=status.HTTP_400_BAD_REQUEST)
+        pricing = calculate_payment_pricing(amount)
+
+        service = get_cashfree_service()
+        if not service.is_configured:
+            return Response(
+                {"detail": "Cashfree is not configured on server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        tx = Transaction.objects.create(
+            user=request.user,
+            type=Transaction.Type.DEPOSIT,
+            status=Transaction.Status.PENDING,
+            amount=amount,
+            description="Wallet top-up initiated",
+            metadata={
+                "payment_method": "cashfree",
+                "purpose": "wallet_topup",
+                "base_amount": pricing.base_amount,
+                "fee_percent": str(pricing.fee_percent),
+                "fee_amount": pricing.fee_amount,
+                "total_amount": pricing.total_amount,
+                "currency": "INR",
+            },
+        )
+
+        try:
+            order = service.create_order(
+                amount_rupees=pricing.total_amount,
+                receipt=f"wallet_{str(tx.id).replace('-', '')[:28]}",
+                customer_id=str(request.user.id).replace('-', '')[:40],
+                customer_name=request.user.display_name or request.user.username or "Player",
+                customer_email=request.user.email or "no-reply@arenadinner.com",
+                customer_phone=request.user.phone_number or "9999999999",
+                notify_url=f"{settings.BACKEND_BASE_URL}/api/payments/cashfree/webhook/",
+                return_url=f"{settings.APP_BASE_URL}/wallet?payment=return",
+                order_note="Wallet top-up",
+                notes={
+                    "transaction_id": str(tx.id),
+                    "user_id": str(request.user.id),
+                    "purpose": "wallet_topup",
+                },
+            )
+        except CashfreeServiceError as exc:
+            tx.status = Transaction.Status.FAILED
+            tx.metadata = _tx_metadata(tx.metadata, {"failure_reason": str(exc)})
+            tx.save(update_fields=["status", "metadata"])
+            return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
+
+        tx.external_reference = order.order_id
+        tx.metadata = _tx_metadata(
+            tx.metadata,
+            {
+                "cashfree_order_id": order.order_id,
+                "cf_order_id": order.cf_order_id,
+                "payment_session_id": order.payment_session_id,
+                "currency": order.order_currency,
+                "order_amount": order.order_amount,
+                "order_status": order.order_status,
+            },
+        )
+        tx.save(update_fields=["external_reference", "metadata"])
+
+        return Response(
+            {
+                "transaction_id": str(tx.id),
+                "order_id": order.order_id,
+                "cf_order_id": order.cf_order_id,
+                "payment_session_id": order.payment_session_id,
+                "amount": order.order_amount,
+                "currency": order.order_currency,
+                "name": PlatformSetting.singleton().website_name or "ArenaDinner",
+                "description": (
+                    f"Wallet top-up (incl. {pricing.fee_percent}% GST/service fee)"
+                    if pricing.fee_amount > 0
+                    else "Wallet top-up"
+                ),
+                "prefill": {
+                    "name": request.user.display_name or request.user.username,
+                    "email": request.user.email,
+                    "contact": request.user.phone_number or "",
+                },
+                "base_amount": pricing.base_amount,
+                "fee_percent": float(pricing.fee_percent),
+                "fee_amount": pricing.fee_amount,
+                "total_amount": pricing.total_amount,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class WalletTopupVerifyView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        tx_id = str(request.data.get("transaction_id") or "").strip()
+        order_id = str(request.data.get("cashfree_order_id") or "").strip()
+        if not tx_id:
+            return Response(
+                {"detail": "transaction_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        service = get_cashfree_service()
+        if not service.is_configured:
+            return Response(
+                {"detail": "Cashfree is not configured on server."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        invoice_number: str | None = None
+        detail = "Wallet top-up successful."
+        after = int(request.user.wallet_balance or 0)
+        tx: Transaction | None = None
+        already_verified = False
+        with db_transaction.atomic():
+            tx = (
+                Transaction.objects.select_for_update()
+                .filter(
+                    id=tx_id,
+                    user=request.user,
+                    type=Transaction.Type.DEPOSIT,
+                )
+                .first()
+            )
+            if tx is None:
+                return Response({"detail": "Wallet top-up transaction not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            if tx.status == Transaction.Status.SUCCESS:
+                already_verified = True
+                detail = "Wallet top-up already verified."
+                after = int(User.objects.filter(id=request.user.id).values_list("wallet_balance", flat=True).first() or 0)
+            if tx.status == Transaction.Status.FAILED:
+                return Response({"detail": "Wallet top-up is marked failed."}, status=status.HTTP_400_BAD_REQUEST)
+
+            if not already_verified:
+                metadata = dict(tx.metadata or {})
+                expected_order = str(metadata.get("cashfree_order_id") or tx.external_reference or "").strip()
+                if not order_id:
+                    order_id = expected_order
+                if expected_order and expected_order != order_id:
+                    return Response({"detail": "Cashfree order id mismatch."}, status=status.HTTP_400_BAD_REQUEST)
+                if not order_id:
+                    return Response({"detail": "cashfree_order_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+                try:
+                    payments = service.fetch_payments(order_id)
+                except CashfreeServiceError as exc:
+                    return Response(
+                        {"detail": f"Unable to verify Cashfree payment: {exc}"},
+                        status=status.HTTP_502_BAD_GATEWAY,
+                    )
+
+                successful = next(
+                    (p for p in payments if str(p.get("payment_status") or "").upper() == "SUCCESS"),
+                    None,
+                )
+                if successful is None:
+                    return Response({"detail": "Cashfree payment not captured."}, status=status.HTTP_400_BAD_REQUEST)
+
+                paid_amount = float(successful.get("payment_amount") or 0)
+                payment_id = str(successful.get("cf_payment_id") or "")
+                expected_total = int(metadata.get("total_amount") or tx.amount)
+
+                if int(round(paid_amount)) != int(expected_total):
+                    return Response(
+                        {"detail": "Paid amount does not match expected payable amount."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                payer = User.objects.select_for_update().get(id=request.user.id)
+                before, after = _wallet_credit(payer, amount=tx.amount)
+
+                tx.status = Transaction.Status.SUCCESS
+                tx.external_reference = payment_id or order_id
+                tx.metadata = _tx_metadata(
+                    metadata,
+                    {
+                        "cashfree_order_id": order_id,
+                        "cf_payment_id": payment_id,
+                        "wallet_before": before,
+                        "wallet_after": after,
+                        "base_amount": int(metadata.get("base_amount") or tx.amount),
+                        "fee_percent": str(metadata.get("fee_percent") or "18"),
+                        "fee_amount": int(metadata.get("fee_amount") or 0),
+                        "total_amount": int(metadata.get("total_amount") or tx.amount),
+                        "currency": str(metadata.get("currency") or "INR"),
+                    },
+                )
+                tx.save(update_fields=["status", "external_reference", "metadata"])
+
+        if tx is not None:
+            try:
+                invoice = generate_and_send_invoice_for_transaction(str(tx.id))
+                invoice_number = invoice.invoice_number if invoice else None
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Failed to generate/send wallet top-up invoice for %s: %s", tx.id, exc)
+
+        return Response(
+            {
+                "detail": detail,
+                "wallet_balance": after,
+                "transaction_id": str(tx.id) if tx else tx_id,
+                "invoice_number": invoice_number,
+            }
+        )
+
+
+class WalletTopupMarkFailedView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        tx_id = str(request.data.get("transaction_id") or "").strip()
+        if not tx_id:
+            return Response({"detail": "transaction_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        reason = str(request.data.get("reason") or "Payment cancelled by user").strip()
+        with db_transaction.atomic():
+            tx = (
+                Transaction.objects.select_for_update()
+                .filter(
+                    id=tx_id,
+                    user=request.user,
+                    type=Transaction.Type.DEPOSIT,
+                    status=Transaction.Status.PENDING,
+                )
+                .first()
+            )
+            if tx is None:
+                return Response({"ok": True, "updated": False})
+            tx.status = Transaction.Status.FAILED
+            tx.metadata = _tx_metadata(tx.metadata, {"failure_reason": reason})
+            tx.save(update_fields=["status", "metadata"])
+
+        return Response({"ok": True, "updated": True})
+
+
+class PlayerWithdrawalRequestView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def get(self, request):
+        withdrawals = (
+            WithdrawalRequest.objects.filter(user=request.user)
+            .select_related("processed_by")
+            .order_by("-requested_at")[:40]
+        )
+        snapshot = _withdrawal_usage_snapshot(request.user)
+        return Response(
+            {
+                "withdrawal_limits": _withdrawal_limits_payload(snapshot),
+                "withdrawals": WithdrawalRequestSerializer(withdrawals, many=True).data,
+            }
+        )
+
+    def post(self, request):
+        amount_raw = request.data.get("amount")
+        try:
+            amount = int(amount_raw)
+        except (TypeError, ValueError):
+            return Response({"detail": "amount must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
+
+        payout_method = str(request.data.get("payout_method") or "").strip().lower()
+        if payout_method not in {"upi", "bank"}:
+            return Response(
+                {"detail": "payout_method must be either 'upi' or 'bank'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payout_details: dict[str, str] = {"method": payout_method}
+        if payout_method == "upi":
+            upi_id = str(request.data.get("upi_id") or "").strip()
+            if not upi_id:
+                return Response(
+                    {"detail": "UPI ID is required when payout method is UPI."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not UPI_REGEX.match(upi_id):
+                return Response(
+                    {"detail": "Please enter a valid UPI ID (example: name@bank)."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            payout_details.update(
+                {
+                    "upi_id": upi_id,
+                    "upi_id_masked": _mask_upi_id(upi_id),
+                }
+            )
+        else:
+            bank_account_name = str(request.data.get("bank_account_name") or "").strip()
+            bank_account_number = str(request.data.get("bank_account_number") or "").strip().replace(" ", "")
+            bank_ifsc = str(request.data.get("bank_ifsc") or "").strip().upper()
+
+            if not bank_account_name:
+                return Response(
+                    {"detail": "Account holder name is required for bank withdrawal."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not bank_account_number.isdigit() or not (9 <= len(bank_account_number) <= 18):
+                return Response(
+                    {"detail": "Enter a valid bank account number (9-18 digits)."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if not IFSC_REGEX.match(bank_ifsc):
+                return Response(
+                    {"detail": "Enter a valid IFSC code."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            payout_details.update(
+                {
+                    "bank_account_name": bank_account_name,
+                    "bank_account_number": bank_account_number,
+                    "bank_account_number_masked": _mask_account_number(bank_account_number),
+                    "bank_ifsc": bank_ifsc,
+                }
+            )
+
+        if amount < WITHDRAW_MIN_AMOUNT:
+            return Response(
+                {"detail": "Minimum withdrawal amount is ₹300."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if amount > WITHDRAW_MAX_AMOUNT:
+            return Response(
+                {"detail": "Maximum withdrawal per request is ₹10,000."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with db_transaction.atomic():
+            player = User.objects.select_for_update().get(id=request.user.id)
+            snapshot = _withdrawal_usage_snapshot(player, for_update=True)
+
+            if snapshot["pending_exists"]:
+                return Response(
+                    {"detail": "You have a pending withdrawal request. Please wait for it to be processed."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if snapshot["attempts_used"] >= WITHDRAW_MAX_DAILY_ATTEMPTS:
+                return Response(
+                    {"detail": "You have reached the maximum of 3 withdrawals for today."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if amount > snapshot["remaining_amount"]:
+                remaining = snapshot["remaining_amount"] / 100
+                return Response(
+                    {"detail": f"You can only withdraw ₹{remaining:,.2f} more today based on your daily limit."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            available_winnings = int(player.winning_balance or 0)
+            if available_winnings < amount:
+                available_rupees = available_winnings / 100
+                return Response(
+                    {"detail": f"Insufficient winning balance. Available: ₹{available_rupees:,.2f}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            try:
+                delta = debit_wallet(player, amount=amount, bucket="winning")
+            except WalletError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+            withdrawal = WithdrawalRequest.objects.create(
+                user=player,
+                amount=amount,
+                status=WithdrawalRequest.Status.PENDING,
+                metadata={
+                    "winning_before": delta.bucket_before,
+                    "winning_after": delta.bucket_after,
+                    "wallet_before": delta.total_before,
+                    "wallet_after": delta.total_after,
+                    "payout_details": payout_details,
+                },
+            )
+
+            tx = Transaction.objects.create(
+                user=player,
+                tournament=None,
+                type=Transaction.Type.WITHDRAWAL,
+                status=Transaction.Status.PENDING,
+                amount=amount,
+                description="Withdrawal request submitted",
+                external_reference=f"WDR-{timezone.now().strftime('%y%m%d%H%M%S')}",
+                metadata={
+                    "withdrawal_request_id": str(withdrawal.id),
+                    "winning_before": delta.bucket_before,
+                    "winning_after": delta.bucket_after,
+                    "wallet_before": delta.total_before,
+                    "wallet_after": delta.total_after,
+                    "payout_method": payout_method,
+                    "payout_details": payout_details,
+                },
+            )
+
+            withdrawal.metadata = _tx_metadata(withdrawal.metadata, {"transaction_id": str(tx.id)})
+            withdrawal.save(update_fields=["metadata"])
+
+            WithdrawalAuditLog.objects.create(
+                withdrawal=withdrawal,
+                actor=player,
+                from_status=None,
+                to_status=WithdrawalRequest.Status.PENDING,
+                note="Withdrawal requested by player.",
+            )
+
+            updated_snapshot = _withdrawal_usage_snapshot(player, for_update=True)
+
+        return Response(
+            {
+                "detail": "Withdrawal request created and sent for admin approval.",
+                "withdrawal": WithdrawalRequestSerializer(withdrawal).data,
+                "wallet_balance": int(player.wallet_balance or 0),
+                "winning_balance": int(player.winning_balance or 0),
+                "withdrawal_limits": _withdrawal_limits_payload(updated_snapshot),
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class AdminWithdrawalListView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        status_filter = str(request.query_params.get("status") or "").strip().lower()
+        queryset = (
+            WithdrawalRequest.objects.select_related("user", "processed_by")
+            .order_by("-requested_at")
+        )
+        if status_filter and status_filter != "all":
+            queryset = queryset.filter(status=status_filter)
+
+        summary = {
+            "pending": queryset.filter(status=WithdrawalRequest.Status.PENDING).count(),
+            "approved": queryset.filter(status=WithdrawalRequest.Status.APPROVED).count(),
+            "rejected": queryset.filter(status=WithdrawalRequest.Status.REJECTED).count(),
+            "total": queryset.count(),
+        }
+
+        return Response(
+            {
+                "summary": summary,
+                "results": [
+                    {
+                        **WithdrawalRequestSerializer(item).data,
+                        "user": {
+                            "id": str(item.user_id),
+                            "username": item.user.username,
+                            "email": item.user.email,
+                        },
+                        "processed_by_username": item.processed_by.username if item.processed_by else None,
+                    }
+                    for item in queryset[:200]
+                ],
+            }
+        )
+
+
+class AdminWithdrawalActionView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def post(self, request, withdrawal_id):
+        action = str(request.data.get("status") or "").strip().lower()
+        payout_reference = str(request.data.get("payout_reference") or "").strip()
+        reason = str(request.data.get("reason") or "").strip()
+
+        if action not in {"approved", "rejected"}:
+            return Response(
+                {"detail": "status must be either 'approved' or 'rejected'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with db_transaction.atomic():
+            withdrawal = (
+                WithdrawalRequest.objects.select_for_update()
+                .select_related("user")
+                .filter(id=withdrawal_id)
+                .first()
+            )
+            if withdrawal is None:
+                return Response({"detail": "Withdrawal request not found."}, status=status.HTTP_404_NOT_FOUND)
+            if withdrawal.status != WithdrawalRequest.Status.PENDING:
+                return Response(
+                    {"detail": "Only pending withdrawal requests can be updated."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            player = User.objects.select_for_update().get(id=withdrawal.user_id)
+            tx = (
+                Transaction.objects.select_for_update()
+                .filter(
+                    user=player,
+                    type=Transaction.Type.WITHDRAWAL,
+                    status=Transaction.Status.PENDING,
+                    metadata__withdrawal_request_id=str(withdrawal.id),
+                )
+                .order_by("-created_at")
+                .first()
+            )
+
+            previous_status = withdrawal.status
+            withdrawal.status = action
+            withdrawal.reason = reason or None
+            withdrawal.processed_by = request.user
+            withdrawal.processed_at = timezone.now()
+            if payout_reference:
+                withdrawal.payout_reference = payout_reference
+            withdrawal.save(update_fields=["status", "reason", "processed_by", "processed_at", "payout_reference"])
+
+            if action == WithdrawalRequest.Status.APPROVED:
+                transfer_meta: dict[str, object] = {}
+                payout_service = get_cashfree_payout_service()
+                if payout_service.is_configured and not payout_reference:
+                    try:
+                        wmeta = dict(withdrawal.metadata or {})
+                        payout_details = dict(wmeta.get("payout_details") or {})
+                        method = str(payout_details.get("method") or "").lower()
+                        beneficiary_id = f"PLY{str(player.id).replace('-', '')[:30]}"
+                        bene_kwargs: dict[str, object] = {
+                            "beneficiary_id": beneficiary_id,
+                            "beneficiary_name": (payout_details.get("bank_account_name") or player.display_name or player.username or "Player"),
+                            "email": player.email or None,
+                            "phone": player.phone_number or None,
+                        }
+                        transfer_mode = "upi"
+                        if method == "upi":
+                            bene_kwargs["vpa"] = payout_details.get("upi_id") or ""
+                            transfer_mode = "upi"
+                        elif method == "bank":
+                            bene_kwargs["bank_account_number"] = payout_details.get("bank_account_number") or ""
+                            bene_kwargs["bank_ifsc"] = payout_details.get("bank_ifsc") or ""
+                            transfer_mode = "banktransfer"
+                        else:
+                            raise CashfreePayoutError("Unknown payout method stored on withdrawal.")
+
+                        payout_service.ensure_beneficiary(**bene_kwargs)
+                        transfer_id = f"WDR{str(withdrawal.id).replace('-', '')[:32]}"
+                        transfer = payout_service.initiate_transfer(
+                            transfer_id=transfer_id,
+                            amount_rupees=float(withdrawal.amount) / 100,
+                            beneficiary_id=beneficiary_id,
+                            transfer_mode=transfer_mode,
+                            remarks=f"ArenaDinner withdrawal {withdrawal.id}",
+                        )
+                        transfer_meta = {
+                            "cashfree_transfer_id": transfer.transfer_id,
+                            "cashfree_cf_transfer_id": transfer.cf_transfer_id,
+                            "cashfree_transfer_status": transfer.status,
+                            "cashfree_transfer_mode": transfer_mode,
+                        }
+                        if transfer.transfer_utr:
+                            transfer_meta["cashfree_transfer_utr"] = transfer.transfer_utr
+                            payout_reference = transfer.transfer_utr
+                        else:
+                            payout_reference = transfer.transfer_id
+                    except CashfreePayoutError as exc:
+                        # Refund immediately and mark as rejected since payout could not be initiated.
+                        try:
+                            credit_wallet(player, amount=withdrawal.amount, bucket="winning")
+                        except WalletError:
+                            pass
+                        withdrawal.status = WithdrawalRequest.Status.REJECTED
+                        withdrawal.reason = f"Cashfree payout failed: {exc}"
+                        withdrawal.metadata = _tx_metadata(
+                            withdrawal.metadata,
+                            {"cashfree_payout_error": str(exc)},
+                        )
+                        withdrawal.save(update_fields=["status", "reason", "metadata"])
+                        if tx is not None:
+                            tx.status = Transaction.Status.FAILED
+                            tx.metadata = _tx_metadata(
+                                tx.metadata,
+                                {"failure_reason": f"Cashfree payout failed: {exc}"},
+                            )
+                            tx.save(update_fields=["status", "metadata"])
+                        return Response(
+                            {"detail": f"Cashfree payout failed: {exc}"},
+                            status=status.HTTP_502_BAD_GATEWAY,
+                        )
+
+                withdrawal.payout_reference = payout_reference or withdrawal.payout_reference
+                if transfer_meta:
+                    withdrawal.metadata = _tx_metadata(withdrawal.metadata, transfer_meta)
+                withdrawal.save(update_fields=["payout_reference", "metadata"])
+
+                if tx is not None:
+                    tx.external_reference = payout_reference or tx.external_reference
+                    tx.metadata = _tx_metadata(
+                        tx.metadata,
+                        {
+                            "admin_processed_by": str(request.user.id),
+                            "withdrawal_status": WithdrawalRequest.Status.APPROVED,
+                            **transfer_meta,
+                        },
+                    )
+                    # Keep tx PENDING until payout webhook confirms settlement, unless manual (no payout service) — then SUCCESS.
+                    if not transfer_meta:
+                        tx.status = Transaction.Status.SUCCESS
+                        tx.save(update_fields=["status", "external_reference", "metadata"])
+                    else:
+                        tx.save(update_fields=["external_reference", "metadata"])
+                Notification.objects.create(
+                    user=player,
+                    type=Notification.Kind.SUCCESS,
+                    title="Withdrawal Approved",
+                    message=f"Your withdrawal request of ₹{withdrawal.amount / 100:.2f} has been approved.",
+                )
+            else:
+                try:
+                    delta = credit_wallet(player, amount=withdrawal.amount, bucket="winning")
+                except WalletError as exc:
+                    return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+                if tx is not None:
+                    tx.status = Transaction.Status.FAILED
+                    tx.metadata = _tx_metadata(
+                        tx.metadata,
+                        {
+                            "admin_processed_by": str(request.user.id),
+                            "withdrawal_status": WithdrawalRequest.Status.REJECTED,
+                            "rejection_reason": reason or None,
+                            "winning_refund_before": delta.bucket_before,
+                            "winning_refund_after": delta.bucket_after,
+                            "wallet_refund_before": delta.total_before,
+                            "wallet_refund_after": delta.total_after,
+                        },
+                    )
+                    tx.save(update_fields=["status", "metadata"])
+                Notification.objects.create(
+                    user=player,
+                    type=Notification.Kind.WARNING,
+                    title="Withdrawal Rejected",
+                    message=(
+                        "Your withdrawal request was rejected."
+                        + (f" Reason: {reason}" if reason else "")
+                    ),
+                )
+
+            WithdrawalAuditLog.objects.create(
+                withdrawal=withdrawal,
+                actor=request.user,
+                from_status=previous_status,
+                to_status=withdrawal.status,
+                note=reason or None,
+            )
+
+        return Response(
+            {
+                "detail": f"Withdrawal {withdrawal.status}.",
+                "withdrawal": WithdrawalRequestSerializer(withdrawal).data,
+            }
+        )
+
+
+class OrganizerPayoutInitiateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsOrganizerOrAdminRole]
+
+    def post(self, request):
+        tournament_id = str(request.data.get("tournament_id", "")).strip()
+        team_id = str(request.data.get("team_id", "")).strip()
+        upi_id = str(request.data.get("upi_id", "")).strip()
+        amount_raw = request.data.get("amount")
+
+        if not tournament_id or not team_id:
+            return Response(
+                {"detail": "tournament_id and team_id are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        tournament_qs = Tournament.objects.filter(id=tournament_id).select_related("organizer")
+        if request.user.role == User.Role.ORGANIZER:
+            tournament_qs = tournament_qs.filter(organizer=request.user)
+        tournament = tournament_qs.first()
+        if tournament is None:
+            return Response(
+                {"detail": "Tournament not found or access denied."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        team = Team.objects.filter(id=team_id).select_related("captain").first()
+        if team is None or not Registration.objects.filter(tournament=tournament, team=team).exists():
+            return Response(
+                {"detail": "Team is not registered in this tournament."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        default_amount = tournament.prize_pool
+        try:
+            amount = int(amount_raw) if amount_raw is not None else default_amount
+        except (TypeError, ValueError):
+            return Response({"detail": "amount must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
+        if amount <= 0:
+            return Response({"detail": "amount must be greater than 0."}, status=status.HTTP_400_BAD_REQUEST)
+
+        with db_transaction.atomic():
+            organizer = User.objects.select_for_update().get(id=tournament.organizer_id)
+            organizer_available = int(organizer.deposit_balance or 0)
+            if organizer_available < amount:
+                send_low_balance_alert_email(
+                    organizer=organizer,
+                    required_amount=amount,
+                    current_balance=organizer_available,
+                )
+                return Response(
+                    {
+                        "detail": "Organizer balance is insufficient for this payout. Low-balance alert email sent."
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            before, after = _wallet_debit(organizer, amount=amount)
+            organizer_ledger = Transaction.objects.create(
+                user=organizer,
+                tournament=tournament,
+                type=Transaction.Type.WALLET_DEBIT,
+                status=Transaction.Status.SUCCESS,
+                amount=amount,
+                description=f"Wallet debit reserved for payout: {tournament.title}",
+                external_reference=f"PAYOUT-RESERVE-{timezone.now().strftime('%y%m%d%H%M%S')}",
+                metadata={
+                    "team_id": str(team.id),
+                    "initiated_by": str(request.user.id),
+                    "wallet_before": before,
+                    "wallet_after": after,
+                },
+            )
+
+            transaction = Transaction.objects.create(
+                user=team.captain,
+                tournament=tournament,
+                type=Transaction.Type.PRIZE_PAYOUT,
+                status=Transaction.Status.PENDING,
+                amount=amount,
+                description=f"Prize payout initiated for {tournament.title}",
+                external_reference=f"PAYOUT-{timezone.now().strftime('%y%m%d%H%M%S')}",
+                metadata={
+                    "team_id": str(team.id),
+                    "upi_id": upi_id or None,
+                    "initiated_by": str(request.user.id),
+                    "organizer_ledger_transaction_id": str(organizer_ledger.id),
+                },
+            )
+
+        send_payout_initiated_email(
+            user=team.captain,
+            tournament=tournament,
+            amount=amount,
+            upi_id=upi_id or None,
+            transaction_id=str(transaction.id),
+        )
+
+        return Response(
+            {
+                "detail": "Prize payout initiated.",
+                "transaction_id": str(transaction.id),
+                "organizer_ledger_transaction_id": str(organizer_ledger.id),
+                "status": transaction.status,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class OrganizerPayoutStatusUpdateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsOrganizerOrAdminRole]
+
+    def post(self, request, transaction_id):
+        transaction = (
+            Transaction.objects.filter(
+                id=transaction_id,
+                type=Transaction.Type.PRIZE_PAYOUT,
+            )
+            .select_related("user", "tournament__organizer")
+            .first()
+        )
+        if transaction is None:
+            return Response({"detail": "Payout transaction not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        tournament = transaction.tournament
+        if tournament is None:
+            return Response({"detail": "Linked tournament not found."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if request.user.role == User.Role.ORGANIZER and tournament.organizer_id != request.user.id:
+            return Response({"detail": "Access denied."}, status=status.HTTP_403_FORBIDDEN)
+
+        next_status = str(request.data.get("status", "")).strip().lower()
+        transfer_reference = str(request.data.get("transfer_reference", "")).strip()
+        reason = str(request.data.get("reason", "")).strip()
+
+        if next_status not in {Transaction.Status.SUCCESS, Transaction.Status.FAILED}:
+            return Response(
+                {"detail": "status must be either 'success' or 'failed'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if transaction.status != Transaction.Status.PENDING:
+            return Response(
+                {"detail": "Only pending payouts can be updated."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with db_transaction.atomic():
+            payout_tx = (
+                Transaction.objects.select_for_update()
+                .select_related("user", "tournament__organizer")
+                .get(id=transaction.id)
+            )
+            winner = User.objects.select_for_update().get(id=payout_tx.user_id)
+            organizer = User.objects.select_for_update().get(id=tournament.organizer_id)
+
+            payout_tx.status = next_status
+            if transfer_reference:
+                payout_tx.external_reference = transfer_reference
+            if reason:
+                payout_tx.description = f"{payout_tx.description} ({reason})"
+
+            if next_status == Transaction.Status.SUCCESS:
+                before, after = _wallet_credit(winner, amount=payout_tx.amount, bucket="winning")
+                payout_tx.metadata = _tx_metadata(
+                    payout_tx.metadata,
+                    {
+                        "winner_wallet_before": before,
+                        "winner_wallet_after": after,
+                    },
+                )
+                payout_tx.save(update_fields=["status", "external_reference", "description", "metadata"])
+            else:
+                before, after = _wallet_credit(organizer, amount=payout_tx.amount)
+                Transaction.objects.create(
+                    user=organizer,
+                    tournament=tournament,
+                    type=Transaction.Type.DEPOSIT,
+                    status=Transaction.Status.SUCCESS,
+                    amount=payout_tx.amount,
+                    description=f"Payout reversal credited back: {tournament.title}",
+                    external_reference=payout_tx.external_reference,
+                    metadata={
+                        "source": "payout_reversal",
+                        "payout_transaction_id": str(payout_tx.id),
+                        "wallet_before": before,
+                        "wallet_after": after,
+                    },
+                )
+                payout_tx.metadata = _tx_metadata(
+                    payout_tx.metadata,
+                    {"failure_reason": reason or "Bank/UPI failure"},
+                )
+                payout_tx.save(update_fields=["status", "external_reference", "description", "metadata"])
+
+        if next_status == Transaction.Status.SUCCESS:
+            send_payout_success_email(
+                user=transaction.user,
+                tournament=tournament,
+                amount=transaction.amount,
+                transaction_id=str(transaction.id),
+                transfer_reference=transfer_reference or transaction.external_reference,
+            )
+            return Response({"detail": "Payout marked successful.", "status": next_status})
+
+        send_payout_failed_email(
+            user=transaction.user,
+            tournament=tournament,
+            amount=transaction.amount,
+            transaction_id=str(transaction.id),
+            reason=reason or "Bank/UPI failure",
+        )
+        return Response({"detail": "Payout marked failed.", "status": next_status})
+
+
+class OrganizerDashboardView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsOrganizerOrAdminRole]
+
+    def get(self, request):
+        user = request.user
+        owned_tenants_qs = Tenant.objects.filter(owner=user).prefetch_related("tournaments").order_by("name")
+        selected_tenant_id = request.query_params.get("tenant")
+        active_tenant = None
+
+        if selected_tenant_id:
+            active_tenant = owned_tenants_qs.filter(id=selected_tenant_id).first()
+            if active_tenant is None:
+                return Response(
+                    {"detail": "Tenant not found for this organizer."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+        elif owned_tenants_qs.exists():
+            active_tenant = owned_tenants_qs.first()
+
+        tournaments_qs = Tournament.objects.filter(organizer=user)
+        if active_tenant is not None:
+            tournaments_qs = tournaments_qs.filter(tenant=active_tenant)
+
+        entries_collected = 0
+        prizes_distributed = 0
+
+        for tournament in tournaments_qs:
+            entries_collected += tournament.filled_slots * tournament.entry_fee
+            if tournament.status == Tournament.Status.COMPLETED:
+                prizes_distributed += tournament.prize_pool
+
+        active_count = tournaments_qs.filter(
+            status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]
+        ).count()
+
+        recent_regs = Registration.objects.filter(tournament__organizer=user)
+        if active_tenant is not None:
+            recent_regs = recent_regs.filter(tournament__tenant=active_tenant)
+        recent_regs = recent_regs.select_related("team", "tournament").order_by("-registered_at")[:5]
+
+        recent_registrations = [
+            {
+                "team": reg.team.name,
+                "tournament": reg.tournament.title,
+                "time": reg.registered_at,
+            }
+            for reg in recent_regs
+        ]
+
+        return Response(
+            {
+                "stats": {
+                    "total_entries_collected": entries_collected,
+                    "prizes_distributed": prizes_distributed,
+                    "net_revenue": entries_collected - prizes_distributed,
+                    "active_tournaments": active_count,
+                },
+                "tenant_context": {
+                    "active_tenant": OrganizerTenantSerializer(active_tenant).data if active_tenant else None,
+                    "tenants": OrganizerTenantSerializer(owned_tenants_qs, many=True).data,
+                },
+                "tournaments": TournamentSerializer(tournaments_qs[:10], many=True).data,
+                "recent_registrations": recent_registrations,
+            }
+        )
+
+
+class OrganizerFinanceView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsOrganizerOrAdminRole]
+
+    def get(self, request):
+        organizer = request.user
+        organizer_id = request.query_params.get("organizer_id")
+        if request.user.role == User.Role.ADMIN and organizer_id:
+            organizer = User.objects.filter(id=organizer_id, role=User.Role.ORGANIZER).first() or request.user
+
+        participant_payments_qs = (
+            Transaction.objects.filter(
+                type=Transaction.Type.ENTRY_FEE,
+                tournament__organizer=organizer,
+            )
+            .select_related("user", "tournament")
+            .order_by("-created_at")
+        )
+        payout_qs = (
+            Transaction.objects.filter(
+                type=Transaction.Type.PRIZE_PAYOUT,
+                tournament__organizer=organizer,
+            )
+            .select_related("user", "tournament")
+            .order_by("-created_at")
+        )
+        wallet_qs = (
+            Transaction.objects.filter(user=organizer)
+            .select_related("tournament")
+            .order_by("-created_at")
+        )
+
+        settled_collections = Transaction.objects.filter(
+            type=Transaction.Type.TOURNAMENT_COLLECTION,
+            tournament__organizer=organizer,
+            status=Transaction.Status.SUCCESS,
+        )
+        settled_wallet = wallet_qs.filter(status=Transaction.Status.SUCCESS)
+        settled_payout = payout_qs.filter(status=Transaction.Status.SUCCESS)
+
+        summary = {
+            "wallet_balance": int(organizer.wallet_balance or 0),
+            "deposit_balance": int(organizer.deposit_balance or 0),
+            "winning_balance": int(organizer.winning_balance or 0),
+            "participant_collections": int(
+                settled_collections.aggregate(total=Sum("amount")).get("total") or 0
+            ),
+            "wallet_topups": int(
+                settled_wallet.filter(type=Transaction.Type.DEPOSIT)
+                .exclude(metadata__source="payout_reversal")
+                .aggregate(total=Sum("amount"))
+                .get("total")
+                or 0
+            ),
+            "wallet_debits": int(
+                settled_wallet.filter(type=Transaction.Type.WALLET_DEBIT)
+                .aggregate(total=Sum("amount"))
+                .get("total")
+                or 0
+            ),
+            "payouts_successful": int(
+                settled_payout.aggregate(total=Sum("amount")).get("total") or 0
+            ),
+            "payouts_pending": int(
+                payout_qs.filter(status=Transaction.Status.PENDING)
+                .aggregate(total=Sum("amount"))
+                .get("total")
+                or 0
+            ),
+            "refunds_issued": int(
+                Transaction.objects.filter(
+                    tournament__organizer=organizer,
+                    type=Transaction.Type.REFUND,
+                    status=Transaction.Status.SUCCESS,
+                )
+                .aggregate(total=Sum("amount"))
+                .get("total")
+                or 0
+            ),
+        }
+
+        return Response(
+            {
+                "summary": summary,
+                "participant_payments": [
+                    {
+                        "id": str(tx.id),
+                        "status": tx.status,
+                        "amount": tx.amount,
+                        "description": tx.description,
+                        "external_reference": tx.external_reference,
+                        "payment_method": str((tx.metadata or {}).get("payment_method") or "unknown"),
+                        "created_at": tx.created_at,
+                        "player": {
+                            "id": str(tx.user_id),
+                            "username": tx.user.username,
+                            "email": tx.user.email,
+                        },
+                        "tournament": (
+                            {
+                                "id": str(tx.tournament_id),
+                                "title": tx.tournament.title,
+                            }
+                            if tx.tournament
+                            else None
+                        ),
+                    }
+                    for tx in participant_payments_qs[:200]
+                ],
+                "payouts": [
+                    {
+                        "id": str(tx.id),
+                        "status": tx.status,
+                        "amount": tx.amount,
+                        "description": tx.description,
+                        "external_reference": tx.external_reference,
+                        "created_at": tx.created_at,
+                        "winner": {
+                            "id": str(tx.user_id),
+                            "username": tx.user.username,
+                            "email": tx.user.email,
+                        },
+                        "tournament": (
+                            {
+                                "id": str(tx.tournament_id),
+                                "title": tx.tournament.title,
+                            }
+                            if tx.tournament
+                            else None
+                        ),
+                    }
+                    for tx in payout_qs[:150]
+                ],
+                "wallet_transactions": [
+                    {
+                        "id": str(tx.id),
+                        "type": tx.type,
+                        "status": tx.status,
+                        "amount": tx.amount,
+                        "description": tx.description,
+                        "external_reference": tx.external_reference,
+                        "metadata": tx.metadata or {},
+                        "created_at": tx.created_at,
+                        "tournament": (
+                            {
+                                "id": str(tx.tournament_id),
+                                "title": tx.tournament.title,
+                            }
+                            if tx.tournament
+                            else None
+                        ),
+                    }
+                    for tx in wallet_qs[:200]
+                ],
+            }
+        )
+
+
+class AdminDashboardView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, _request):
+        from accounts.models import User
+
+        total_users = User.objects.count()
+        active_tournaments = Tournament.objects.filter(
+            status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]
+        ).count()
+        verified_organizers = Tenant.objects.filter(is_verified=True).count()
+        platform_revenue = (
+            Transaction.objects.filter(
+                type__in=[Transaction.Type.ENTRY_FEE, Transaction.Type.DEPOSIT],
+                status=Transaction.Status.SUCCESS,
+            )
+            .aggregate(total=Sum("amount"))
+            .get("total")
+            or 0
+        )
+
+        tenants = []
+        for tenant in Tenant.objects.all()[:10]:
+            revenue = 0
+            for tournament in tenant.tournaments.all():
+                revenue += tournament.entry_fee * tournament.filled_slots
+
+            tenants.append(
+                {
+                    "id": str(tenant.id),
+                    "name": tenant.name,
+                    "slug": tenant.slug,
+                    "tournaments": tenant.tournaments.count(),
+                    "revenue": revenue,
+                    "verified": tenant.is_verified,
+                }
+            )
+
+        return Response(
+            {
+                "platform_stats": {
+                    "total_users": total_users,
+                    "active_tournaments": active_tournaments,
+                    "verified_organizers": verified_organizers,
+                    "platform_revenue": platform_revenue,
+                },
+                "tournaments": TournamentSerializer(
+                    Tournament.objects.select_related("organizer")[:20], many=True
+                ).data,
+                "tenants": tenants,
+                "pending_actions": [],
+                "system_status": [
+                    {"label": "Auth Service", "status": "operational"},
+                    {"label": "Database", "status": "operational"},
+                    {"label": "API", "status": "operational"},
+                ],
+            }
+        )
+
+
+class AdminOrganizerOptionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ["id", "username", "email"]
+
+
+class AdminTenantSerializer(serializers.ModelSerializer):
+    owner_id = serializers.UUIDField(source="owner.id", read_only=True)
+    owner_username = serializers.CharField(source="owner.username", read_only=True)
+    owner_email = serializers.EmailField(source="owner.email", read_only=True)
+    tournaments = serializers.SerializerMethodField()
+    revenue = serializers.SerializerMethodField()
+    verified = serializers.BooleanField(source="is_verified", read_only=True)
+
+    class Meta:
+        model = Tenant
+        fields = [
+            "id",
+            "owner_id",
+            "owner_username",
+            "owner_email",
+            "name",
+            "slug",
+            "logo_url",
+            "banner_url",
+            "primary_color",
+            "description",
+            "verified",
+            "tournaments",
+            "revenue",
+            "created_at",
+        ]
+
+    def get_tournaments(self, obj: Tenant) -> int:
+        return obj.tournaments.count()
+
+    def get_revenue(self, obj: Tenant) -> int:
+        revenue = 0
+        for tournament in obj.tournaments.all():
+            revenue += tournament.entry_fee * tournament.filled_slots
+        return revenue
+
+
+class AdminTenantCreateSerializer(serializers.Serializer):
+    owner_id = serializers.UUIDField()
+    name = serializers.CharField(max_length=150)
+    slug = serializers.CharField(max_length=160, required=False, allow_blank=True)
+    logo_url = serializers.URLField(required=False, allow_blank=True, allow_null=True)
+    banner_url = serializers.URLField(required=False, allow_blank=True, allow_null=True)
+    primary_color = serializers.CharField(max_length=16, required=False, default="#f59e0b")
+    description = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    is_verified = serializers.BooleanField(required=False, default=False)
+
+    def validate_owner_id(self, value):
+        owner = User.objects.filter(id=value, role=User.Role.ORGANIZER).first()
+        if owner is None:
+            raise serializers.ValidationError("Owner must be a valid organizer account.")
+        return value
+
+    def validate_slug(self, value):
+        if not value:
+            return value
+        normalized = slugify(value)
+        if not normalized:
+            raise serializers.ValidationError("Slug must contain letters or numbers.")
+        return normalized
+
+    def create(self, validated_data):
+        owner = User.objects.get(id=validated_data["owner_id"])
+        name = validated_data["name"].strip()
+        slug = validated_data.get("slug") or slugify(name)
+        if not slug:
+            raise serializers.ValidationError({"slug": "Slug could not be derived. Add a valid slug."})
+
+        try:
+            return Tenant.objects.create(
+                owner=owner,
+                name=name,
+                slug=slug,
+                logo_url=validated_data.get("logo_url") or None,
+                banner_url=validated_data.get("banner_url") or None,
+                primary_color=validated_data.get("primary_color") or "#f59e0b",
+                description=validated_data.get("description") or None,
+                is_verified=validated_data.get("is_verified", False),
+            )
+        except IntegrityError as exc:
+            raise serializers.ValidationError({"slug": "A tenant with this slug already exists."}) from exc
+
+
+class AdminTenantListCreateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, _request):
+        queryset = Tenant.objects.select_related("owner").prefetch_related("tournaments").order_by("-created_at")
+        return Response({"results": AdminTenantSerializer(queryset, many=True).data})
+
+    def post(self, request):
+        serializer = AdminTenantCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        tenant = serializer.save()
+        return Response(AdminTenantSerializer(tenant).data, status=status.HTTP_201_CREATED)
+
+
+class AdminOrganizerListView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, _request):
+        organizers = User.objects.filter(role=User.Role.ORGANIZER).order_by("username")
+        return Response({"results": AdminOrganizerOptionSerializer(organizers, many=True).data})
+
+
+class AdminUserSerializer(serializers.ModelSerializer):
+    pending_captaincy_request = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = [
+            "id",
+            "username",
+            "email",
+            "role",
+            "wallet_balance",
+            "is_active",
+            "pending_captaincy_request",
+            "created_at",
+        ]
+
+    def get_pending_captaincy_request(self, obj: User) -> bool:
+        annotated_value = getattr(obj, "has_pending_captaincy_request", None)
+        if annotated_value is not None:
+            return bool(annotated_value)
+        return CaptaincyRequest.objects.filter(
+            user=obj,
+            status=CaptaincyRequest.Status.PENDING,
+        ).exists()
+
+
+class AdminFinanceTransactionSerializer(serializers.ModelSerializer):
+    user_id = serializers.UUIDField(source="user.id", read_only=True)
+    user_username = serializers.CharField(source="user.username", read_only=True)
+    user_email = serializers.EmailField(source="user.email", read_only=True)
+    tournament_id = serializers.UUIDField(source="tournament.id", read_only=True, allow_null=True)
+    tournament_title = serializers.CharField(source="tournament.title", read_only=True, allow_null=True)
+    metadata = serializers.JSONField(read_only=True)
+
+    class Meta:
+        model = Transaction
+        fields = [
+            "id",
+            "type",
+            "status",
+            "amount",
+            "description",
+            "external_reference",
+            "created_at",
+            "metadata",
+            "user_id",
+            "user_username",
+            "user_email",
+            "tournament_id",
+            "tournament_title",
+        ]
+
+
+class PlatformSettingSerializer(serializers.ModelSerializer):
+    gst_percentage = serializers.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        min_value=0,
+        max_value=100,
+        coerce_to_string=False,
+    )
+
+    class Meta:
+        model = PlatformSetting
+        fields = [
+            "website_name",
+            "website_logo",
+            "favicon_icon",
+            "support_email",
+            "maintenance_mode",
+            "registrations_enabled",
+            "tournaments_visible",
+            "gst_enabled",
+            "gst_percentage",
+            "updated_at",
+        ]
+
+
+class PublicSiteSettingSerializer(serializers.ModelSerializer):
+    gst_percentage = serializers.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        min_value=0,
+        max_value=100,
+        coerce_to_string=False,
+    )
+
+    class Meta:
+        model = PlatformSetting
+        fields = [
+            "website_name",
+            "website_logo",
+            "favicon_icon",
+            "maintenance_mode",
+            "gst_enabled",
+            "gst_percentage",
+            "updated_at",
+        ]
+
+
+class AdminTournamentListView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        queryset = Tournament.objects.select_related("organizer", "tenant").order_by("-created_at")
+
+        search = (request.query_params.get("search") or "").strip()
+        status_filter = (request.query_params.get("status") or "").strip()
+        game_filter = (request.query_params.get("game") or "").strip()
+
+        if search:
+            queryset = queryset.filter(
+                Q(title__icontains=search)
+                | Q(organizer__username__icontains=search)
+                | Q(tenant__name__icontains=search)
+            )
+        if status_filter and status_filter != "all":
+            queryset = queryset.filter(status=status_filter)
+        if game_filter and game_filter != "all":
+            queryset = queryset.filter(game=game_filter)
+
+        return Response({"results": TournamentSerializer(queryset[:200], many=True).data})
+
+
+class AdminUserListView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        pending_request_qs = CaptaincyRequest.objects.filter(
+            user_id=OuterRef("pk"),
+            status=CaptaincyRequest.Status.PENDING,
+        )
+        queryset = User.objects.annotate(
+            has_pending_captaincy_request=Exists(pending_request_qs)
+        ).order_by("-created_at")
+        search = (request.query_params.get("search") or "").strip()
+        role_filter = (request.query_params.get("role") or "").strip()
+
+        if search:
+            queryset = queryset.filter(
+                Q(username__icontains=search)
+                | Q(email__icontains=search)
+                | Q(display_name__icontains=search)
+            )
+        if role_filter and role_filter != "all":
+            queryset = queryset.filter(role=role_filter)
+
+        total_users = User.objects.count()
+        summary = {
+            "total_users": total_users,
+            "players": User.objects.filter(role=User.Role.PLAYER).count(),
+            "captains": User.objects.filter(role=User.Role.CAPTAIN).count(),
+            "organizers": User.objects.filter(role=User.Role.ORGANIZER).count(),
+            "admins": User.objects.filter(role=User.Role.ADMIN).count(),
+        }
+        return Response({"summary": summary, "results": AdminUserSerializer(queryset[:300], many=True).data})
+
+
+class AdminCaptainAssignmentSerializer(serializers.Serializer):
+    is_captain = serializers.BooleanField(required=True)
+
+    def validate(self, attrs):
+        target_user: User = self.context["target_user"]
+        assign_captain = attrs["is_captain"]
+
+        if target_user.role not in {User.Role.PLAYER, User.Role.CAPTAIN}:
+            raise serializers.ValidationError("Only player accounts can be assigned as captains.")
+
+        captains_team_count = Team.objects.filter(captain=target_user).count()
+        team_membership_count = TeamMember.objects.filter(user=target_user).count()
+
+        if assign_captain and team_membership_count > 0 and captains_team_count == 0:
+            raise serializers.ValidationError(
+                "This player is already in a team. Remove them from that team before assigning captain role."
+            )
+
+        if not assign_captain and captains_team_count > 0:
+            raise serializers.ValidationError(
+                "Captain role cannot be removed while the user still captains a team."
+            )
+
+        return attrs
+
+
+class AdminUserCaptainAssignmentView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def post(self, request, user_id):
+        target_user = User.objects.filter(id=user_id).first()
+        if target_user is None:
+            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = AdminCaptainAssignmentSerializer(
+            data=request.data,
+            context={"target_user": target_user},
+        )
+        serializer.is_valid(raise_exception=True)
+
+        should_be_captain = serializer.validated_data["is_captain"]
+        next_role = User.Role.CAPTAIN if should_be_captain else User.Role.PLAYER
+
+        if target_user.role != next_role:
+            target_user.role = next_role
+            target_user.save(update_fields=["role"])
+
+        if should_be_captain:
+            pending_request = (
+                CaptaincyRequest.objects.filter(
+                    user=target_user,
+                    status=CaptaincyRequest.Status.PENDING,
+                )
+                .order_by("-created_at")
+                .first()
+            )
+            if pending_request:
+                has_team = Team.objects.filter(captain=target_user).exists() or TeamMember.objects.filter(user=target_user).exists()
+                if not has_team:
+                    created_team = Team.objects.create(
+                        name=pending_request.requested_team_name,
+                        tag=pending_request.requested_team_tag or None,
+                        captain=target_user,
+                    )
+                    TeamMember.objects.create(
+                        team=created_team,
+                        user=target_user,
+                        in_game_name=target_user.username,
+                    )
+
+                pending_request.status = CaptaincyRequest.Status.APPROVED
+                pending_request.reviewed_by = request.user
+                pending_request.reviewed_at = timezone.now()
+                pending_request.save(update_fields=["status", "reviewed_by", "reviewed_at", "updated_at"])
+
+        return Response(
+            {
+                "detail": "Captain assignment updated.",
+                "user": AdminUserSerializer(target_user).data,
+            }
+        )
+
+
+class AdminFinanceOverviewView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        transaction_qs = Transaction.objects.select_related("user", "tournament").order_by("-created_at")
+        status_filter = str(request.query_params.get("status") or "").strip().lower()
+        type_filter = str(request.query_params.get("type") or "").strip().lower()
+        query = str(request.query_params.get("q") or "").strip()
+        date_from = str(request.query_params.get("date_from") or "").strip()
+        date_to = str(request.query_params.get("date_to") or "").strip()
+
+        if status_filter and status_filter != "all":
+            transaction_qs = transaction_qs.filter(status=status_filter)
+        if type_filter and type_filter != "all":
+            transaction_qs = transaction_qs.filter(type=type_filter)
+        if query:
+            transaction_qs = transaction_qs.filter(
+                Q(description__icontains=query)
+                | Q(external_reference__icontains=query)
+                | Q(user__username__icontains=query)
+                | Q(user__email__icontains=query)
+                | Q(tournament__title__icontains=query)
+            )
+        if date_from:
+            transaction_qs = transaction_qs.filter(created_at__date__gte=date_from)
+        if date_to:
+            transaction_qs = transaction_qs.filter(created_at__date__lte=date_to)
+
+        total_count = transaction_qs.count()
+        settled_qs = transaction_qs.filter(status=Transaction.Status.SUCCESS)
+
+        summary = {
+            "platform_revenue": (
+                settled_qs.filter(type__in=[Transaction.Type.ENTRY_FEE, Transaction.Type.DEPOSIT])
+                .aggregate(total=Sum("amount"))
+                .get("total")
+                or 0
+            ),
+            "entry_fees": (
+                settled_qs.filter(type=Transaction.Type.ENTRY_FEE).aggregate(total=Sum("amount")).get("total")
+                or 0
+            ),
+            "deposits": (
+                settled_qs.filter(type=Transaction.Type.DEPOSIT).aggregate(total=Sum("amount")).get("total")
+                or 0
+            ),
+            "prize_payouts": (
+                settled_qs.filter(type=Transaction.Type.PRIZE_PAYOUT).aggregate(total=Sum("amount")).get("total")
+                or 0
+            ),
+            "refunds": (
+                settled_qs.filter(type=Transaction.Type.REFUND).aggregate(total=Sum("amount")).get("total") or 0
+            ),
+            "referral_bonuses": (
+                settled_qs.filter(type=Transaction.Type.REFERRAL_BONUS).aggregate(total=Sum("amount")).get("total")
+                or 0
+            ),
+            "organizer_collections": (
+                settled_qs.filter(type=Transaction.Type.TOURNAMENT_COLLECTION)
+                .aggregate(total=Sum("amount"))
+                .get("total")
+                or 0
+            ),
+            "wallet_debits": (
+                settled_qs.filter(type=Transaction.Type.WALLET_DEBIT)
+                .aggregate(total=Sum("amount"))
+                .get("total")
+                or 0
+            ),
+            "total_count": total_count,
+            "pending_count": transaction_qs.filter(status=Transaction.Status.PENDING).count(),
+            "failed_count": transaction_qs.filter(status=Transaction.Status.FAILED).count(),
+            "success_count": transaction_qs.filter(status=Transaction.Status.SUCCESS).count(),
+        }
+
+        return Response(
+            {
+                "summary": summary,
+                "applied_filters": {
+                    "status": status_filter or "all",
+                    "type": type_filter or "all",
+                    "q": query,
+                    "date_from": date_from or None,
+                    "date_to": date_to or None,
+                },
+                "transactions": AdminFinanceTransactionSerializer(transaction_qs[:120], many=True).data,
+            }
+        )
+
+
+class AdminFinanceTransactionReconcileView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def post(self, request, transaction_id):
+        tx = (
+            Transaction.objects.select_related("user", "tournament")
+            .filter(id=transaction_id)
+            .first()
+        )
+        if tx is None:
+            return Response({"detail": "Transaction not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        next_status = str(request.data.get("status") or "").strip().lower()
+        note = str(request.data.get("note") or "").strip()
+        if next_status not in {Transaction.Status.SUCCESS, Transaction.Status.FAILED}:
+            return Response(
+                {"detail": "status must be either 'success' or 'failed'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if tx.status != Transaction.Status.PENDING:
+            return Response(
+                {"detail": "Only pending transactions can be reconciled."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if tx.type != Transaction.Type.DEPOSIT:
+            return Response(
+                {"detail": "Only pending wallet top-up transactions can be reconciled here."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with db_transaction.atomic():
+            locked_tx = Transaction.objects.select_for_update().select_related("user").get(id=tx.id)
+            user = User.objects.select_for_update().get(id=locked_tx.user_id)
+            metadata = dict(locked_tx.metadata or {})
+            metadata.update(
+                {
+                    "admin_reconciled": True,
+                    "admin_reconciled_by": str(request.user.id),
+                    "admin_note": note or None,
+                }
+            )
+
+            if next_status == Transaction.Status.SUCCESS:
+                before, after = _wallet_credit(user, amount=locked_tx.amount)
+                metadata["wallet_before"] = before
+                metadata["wallet_after"] = after
+
+            locked_tx.status = next_status
+            locked_tx.metadata = metadata
+            locked_tx.save(update_fields=["status", "metadata"])
+
+        return Response(
+            {
+                "detail": "Transaction reconciled.",
+                "transaction": AdminFinanceTransactionSerializer(locked_tx).data,
+            }
+        )
+
+
+class AdminSettingsView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, _request):
+        setting = PlatformSetting.singleton()
+        return Response(PlatformSettingSerializer(setting).data)
+
+    def patch(self, request):
+        setting = PlatformSetting.singleton()
+        serializer = PlatformSettingSerializer(setting, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+
+class SiteSettingsView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, _request):
+        setting = PlatformSetting.singleton()
+        return Response(PublicSiteSettingSerializer(setting).data)
+
+
+class OrganizerTenantSerializer(serializers.ModelSerializer):
+    tournaments = serializers.SerializerMethodField()
+    revenue = serializers.SerializerMethodField()
+    verified = serializers.BooleanField(source="is_verified", read_only=True)
+
+    class Meta:
+        model = Tenant
+        fields = [
+            "id",
+            "name",
+            "slug",
+            "logo_url",
+            "banner_url",
+            "primary_color",
+            "description",
+            "verified",
+            "tournaments",
+            "revenue",
+            "created_at",
+        ]
+
+    def get_tournaments(self, obj: Tenant) -> int:
+        return obj.tournaments.count()
+
+    def get_revenue(self, obj: Tenant) -> int:
+        revenue = 0
+        for tournament in obj.tournaments.all():
+            revenue += tournament.entry_fee * tournament.filled_slots
+        return revenue
+
+
+class OrganizerTenantUpdateSerializer(serializers.Serializer):
+    name = serializers.CharField(max_length=150, required=False, allow_blank=False)
+    slug = serializers.CharField(max_length=160, required=False, allow_blank=False)
+    logo_url = serializers.URLField(required=False, allow_blank=True, allow_null=True)
+    banner_url = serializers.URLField(required=False, allow_blank=True, allow_null=True)
+    primary_color = serializers.CharField(max_length=16, required=False)
+    description = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+
+    def validate_slug(self, value):
+        normalized = slugify(value)
+        if not normalized:
+            raise serializers.ValidationError("Slug must contain letters or numbers.")
+        return normalized
+
+
+class OrganizerTenantListView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsOrganizerOrAdminRole]
+
+    def get(self, request):
+        queryset = Tenant.objects.filter(owner=request.user).prefetch_related("tournaments").order_by("name")
+        return Response({"results": OrganizerTenantSerializer(queryset, many=True).data})
+
+
+class OrganizerTenantDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsOrganizerOrAdminRole]
+
+    def patch(self, request, tenant_id):
+        tenant = Tenant.objects.filter(id=tenant_id, owner=request.user).first()
+        if tenant is None:
+            return Response(
+                {"detail": "Tenant not found for this organizer."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        serializer = OrganizerTenantUpdateSerializer(data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        updates = serializer.validated_data
+
+        for field in ("name", "slug", "primary_color"):
+            if field in updates:
+                setattr(tenant, field, updates[field])
+
+        for field in ("logo_url", "banner_url", "description"):
+            if field in updates:
+                value = updates[field]
+                setattr(tenant, field, value or None)
+
+        try:
+            tenant.save()
+        except IntegrityError as exc:
+            raise serializers.ValidationError({"slug": "A tenant with this slug already exists."}) from exc
+
+        tenant = Tenant.objects.filter(id=tenant.id).prefetch_related("tournaments").first()
+        return Response(OrganizerTenantSerializer(tenant).data)

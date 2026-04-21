@@ -1,0 +1,370 @@
+@import url('https://fonts.googleapis.com/css2?family=Anton&family=Archivo:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --tenant-primary: #F59E0B;
+    --tenant-primary-dark: #D97706;
+    --arena-bg: 8 10 14;
+    --arena-surface: 14 18 26;
+    --arena-card: 19 24 35;
+    --arena-border: 44 51 69;
+    --arena-hover: 26 33 48;
+    --arena-text-strong: 250 251 255;
+    --arena-text-body: 209 217 232;
+    --arena-text-muted: 134 146 172;
+    --arena-card-gradient: linear-gradient(132deg, rgba(21, 27, 40, 0.96) 0%, rgba(17, 23, 35, 0.94) 45%, rgba(24, 32, 48, 0.94) 100%);
+    --arena-shadow-card: 0 18px 46px -24px rgba(0, 0, 0, 0.92);
+    --arena-cut: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--arena-border)) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: rgb(var(--arena-border));
+    border-radius: 3px;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    background-color: rgb(var(--arena-bg));
+    background-image:
+      radial-gradient(circle at 8% -4%, rgba(212, 255, 58, 0.12), transparent 34%),
+      radial-gradient(circle at 92% -6%, rgba(34, 211, 238, 0.1), transparent 36%),
+      linear-gradient(180deg, #0a0b10 0%, #07080c 100%);
+    color: rgb(var(--arena-text-body));
+    font-family: 'Archivo', sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    margin: 0;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: 'Anton', 'Archivo', sans-serif;
+    font-weight: 400;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+}
+
+@layer components {
+  .app-page-bg {
+    background-color: rgb(var(--arena-bg));
+    background-image:
+      radial-gradient(circle at 50% -25%, rgba(212, 255, 58, 0.08), transparent 46%),
+      radial-gradient(circle at 90% 8%, rgba(34, 211, 238, 0.09), transparent 38%),
+      linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px),
+      linear-gradient(180deg, #090b11 0%, #06070b 100%);
+    background-size: auto, auto, 56px 56px, 56px 56px, auto;
+  }
+
+  .arena-app {
+    color: rgb(var(--arena-text-body));
+  }
+
+  .arena-app .app-shell-content {
+    width: 100%;
+  }
+
+  .arena-app .app-shell-content > .arena-card,
+  .arena-app .app-shell-content > div > .arena-card {
+    border-color: rgb(var(--arena-border) / 0.95);
+  }
+
+  .arena-card {
+    @apply border backdrop-blur-sm;
+    background: var(--arena-card-gradient);
+    border-color: rgb(var(--arena-border) / 0.92);
+    box-shadow: var(--arena-shadow-card);
+    position: relative;
+    overflow: hidden;
+    clip-path: var(--arena-cut);
+  }
+
+  .arena-card::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 12% 0%, rgba(34, 211, 238, 0.09), transparent 42%),
+      radial-gradient(circle at 85% 100%, rgba(212, 255, 58, 0.07), transparent 48%);
+    opacity: 0.95;
+  }
+
+  .arena-card > * {
+    position: relative;
+    z-index: 1;
+  }
+
+  .arena-card-interactive {
+    transition: transform 180ms ease, border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+  }
+
+  .arena-card-interactive:hover {
+    transform: translateY(-1px);
+    border-color: rgb(251 191 36 / 0.45);
+    box-shadow: 0 24px 52px -26px rgba(2, 6, 23, 0.95);
+  }
+
+  .arena-card-premium {
+    @apply arena-card relative overflow-hidden;
+    border: 1px solid transparent;
+    background:
+      linear-gradient(180deg, rgba(24, 34, 56, 0.96), rgba(16, 24, 42, 0.93)) padding-box,
+      linear-gradient(120deg,
+        rgba(34, 211, 238, 0.36),
+        rgba(56, 189, 248, 0.22),
+        rgba(212, 255, 58, 0.3),
+        rgba(59, 130, 246, 0.22),
+        rgba(34, 211, 238, 0.36)) border-box;
+    background-size: 100% 100%, 280% 280%;
+    animation: arenaGradientShift 12s ease infinite;
+    box-shadow: 0 14px 44px rgba(2, 6, 23, 0.55);
+    transition: box-shadow 220ms ease, transform 220ms ease;
+  }
+
+  .arena-card-premium::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 14% 0%, rgba(34, 211, 238, 0.16), transparent 42%),
+      radial-gradient(circle at 90% 100%, rgba(212, 255, 58, 0.13), transparent 45%);
+    opacity: 0.9;
+  }
+
+  .arena-card-premium:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 22px 56px rgba(2, 6, 23, 0.62);
+  }
+
+  .arena-card-premium > * {
+    position: relative;
+    z-index: 1;
+  }
+
+  .arena-input {
+    @apply w-full border px-4 py-2.5 focus-visible:outline-none focus-visible:border-gold-500 focus-visible:ring-1 focus-visible:ring-gold-500 transition-colors motion-reduce:transition-none text-sm;
+    background: linear-gradient(180deg, rgb(var(--arena-surface) / 0.9), rgb(var(--arena-surface) / 0.85));
+    border-color: rgb(var(--arena-border) / 0.95);
+    color: rgb(var(--arena-text-strong));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+    clip-path: var(--arena-cut);
+  }
+
+  .arena-input::placeholder {
+    color: rgb(var(--arena-text-muted));
+  }
+
+  .arena-label {
+    @apply block text-xs font-semibold uppercase tracking-wider mb-1.5;
+    color: rgb(var(--arena-text-muted));
+  }
+
+  .arena-nav-link {
+    @apply px-4 py-2 text-[0.86rem] font-semibold transition-colors;
+    letter-spacing: 0.01em;
+    clip-path: var(--arena-cut);
+  }
+
+  .arena-nav-link-active {
+    color: rgb(251 191 36);
+    border: 1px solid rgb(245 158 11 / 0.28);
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.2), rgba(245, 158, 11, 0.08));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+
+  .arena-nav-link-idle {
+    color: rgb(var(--arena-text-muted));
+    border: 1px solid transparent;
+  }
+
+  .arena-nav-link-idle:hover {
+    color: rgb(var(--arena-text-strong));
+    border-color: rgb(255 255 255 / 0.1);
+    background: rgb(255 255 255 / 0.03);
+  }
+
+  .arena-brand-title {
+    font-family: 'Anton', 'Archivo', sans-serif;
+    font-size: clamp(1.1rem, 1.5vw, 1.55rem);
+    line-height: 0.92;
+    letter-spacing: 0;
+    text-transform: uppercase;
+    color: rgb(var(--arena-text-strong));
+    text-shadow:
+      -1px 0 0 rgba(56, 189, 248, 0.34),
+      1px 0 0 rgba(212, 255, 58, 0.22);
+    white-space: nowrap;
+  }
+
+  .arena-app .app-shell-content h1,
+  .arena-app .app-shell-public h1 {
+    letter-spacing: -0.02em;
+  }
+
+  .arena-app table {
+    width: 100%;
+    border-collapse: collapse;
+    background: linear-gradient(180deg, rgba(15, 21, 33, 0.9), rgba(12, 18, 29, 0.88));
+    border: 1px solid rgb(var(--arena-border) / 0.85);
+    border-radius: 14px;
+    overflow: hidden;
+  }
+
+  .arena-app table thead th {
+    background: linear-gradient(180deg, rgba(20, 28, 44, 0.95), rgba(17, 24, 38, 0.95));
+    color: rgb(var(--arena-text-muted));
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    border-bottom: 1px solid rgb(var(--arena-border) / 0.9);
+  }
+
+  .arena-app table tbody tr {
+    border-bottom: 1px solid rgb(var(--arena-border) / 0.55);
+    transition: background-color 150ms ease;
+  }
+
+  .arena-app table tbody tr:last-child {
+    border-bottom: none;
+  }
+
+  .arena-app table tbody tr:hover {
+    background: rgba(255, 255, 255, 0.03);
+  }
+
+  .arena-app table td {
+    color: rgb(var(--arena-text-body));
+    font-size: 0.9rem;
+  }
+
+  .arena-app button,
+  .arena-app a {
+    transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+  }
+
+  .live-indicator {
+    @apply inline-flex items-center gap-1.5 text-xs font-bold text-danger-400 uppercase tracking-wider;
+  }
+
+  .live-indicator::before {
+    content: '';
+    @apply w-2 h-2 rounded-full bg-danger-400 animate-pulse;
+    display: inline-block;
+  }
+
+  .rank-gold {
+    @apply text-gold-400 font-bold;
+  }
+
+  .rank-silver {
+    @apply text-slate-300 font-bold;
+  }
+
+  .rank-bronze {
+    @apply text-amber-600 font-bold;
+  }
+
+  .tab-active {
+    @apply text-gold-400 border-b-2 border-gold-400;
+  }
+
+  .tab-inactive {
+    @apply border-b-2 border-transparent transition-colors;
+    color: rgb(var(--arena-text-muted));
+  }
+
+  .tab-inactive:hover {
+    color: rgb(var(--arena-text-strong));
+    border-color: rgb(var(--arena-border));
+  }
+
+  .section-heading {
+    @apply font-display text-2xl font-bold uppercase tracking-wide;
+    color: rgb(var(--arena-text-strong));
+    line-height: 1;
+  }
+
+  .gradient-text-gold {
+    @apply bg-gradient-to-r from-gold-400 to-gold-600 bg-clip-text text-transparent;
+  }
+
+  .gradient-text-cyan {
+    @apply bg-gradient-to-r from-cyan-400 to-cyan-600 bg-clip-text text-transparent;
+  }
+
+  .score-flash {
+    animation: scoreFlash 0.6s ease-out;
+  }
+
+  .arena-chamfer {
+    clip-path: var(--arena-cut);
+  }
+}
+
+@keyframes arenaGradientShift {
+  0% {
+    background-position: 0 0, 0% 50%;
+  }
+  50% {
+    background-position: 0 0, 100% 50%;
+  }
+  100% {
+    background-position: 0 0, 0% 50%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arena-card-premium {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  .arena-card-premium:hover {
+    transform: none !important;
+  }
+
+  .live-indicator::before,
+  .score-flash {
+    animation: none !important;
+  }
+
+  .arena-card-interactive {
+    transition: none !important;
+  }
+
+  .arena-card-interactive:hover {
+    transform: none !important;
+  }
+
+  .arena-app table tbody tr {
+    transition: none !important;
+  }
+}

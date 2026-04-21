@@ -1,0 +1,441 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
+import {
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  ChevronDown,
+  Info,
+  LayoutDashboard,
+  LogOut,
+  Menu,
+  Settings,
+  Skull,
+  Swords,
+  Trophy,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { useAuth } from '../../context/AuthContext';
+import { useSiteSettings } from '../../context/SiteSettingsContext';
+import { notificationsApi } from '../../lib/api';
+import type { Notification as AppNotification } from '../../types/database';
+import { Badge } from '../ui/Badge';
+
+function getNotificationIcon(type: AppNotification['type']) {
+  switch (type) {
+    case 'success':
+      return <CheckCircle2 size={15} className="text-success-400" />;
+    case 'warning':
+      return <AlertTriangle size={15} className="text-warning-400" />;
+    case 'elimination':
+      return <Skull size={15} className="text-danger-400" />;
+    case 'prize':
+      return <Trophy size={15} className="text-gold-400" />;
+    default:
+      return <Info size={15} className="text-cyan-400" />;
+  }
+}
+
+function formatNotificationTime(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+
+  return date.toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function Navbar() {
+  const { user, profile, signOut } = useAuth();
+  const { settings } = useSiteSettings();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [notificationsLoading, setNotificationsLoading] = useState(false);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
+
+  const loadNotifications = useCallback(async () => {
+    if (!user) return;
+    setNotificationsLoading(true);
+
+    try {
+      const payload = await notificationsApi.list(25);
+      setNotifications(payload.results);
+      setUnreadCount(payload.unread_count);
+    } catch {
+      // Keep previous notifications if request fails.
+    } finally {
+      setNotificationsLoading(false);
+    }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) {
+      setNotifications([]);
+      setUnreadCount(0);
+      setNotificationsOpen(false);
+      return;
+    }
+
+    void loadNotifications();
+  }, [user, loadNotifications]);
+
+  useEffect(() => {
+    setMenuOpen(false);
+    setProfileOpen(false);
+    setNotificationsOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [profile?.avatar_url]);
+
+  const handleSignOut = async () => {
+    await signOut();
+    navigate('/');
+  };
+
+  const handleToggleNotifications = () => {
+    const nextState = !notificationsOpen;
+    setNotificationsOpen(nextState);
+    setProfileOpen(false);
+    if (nextState) {
+      void loadNotifications();
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    if (unreadCount === 0) return;
+
+    try {
+      await notificationsApi.markAllRead();
+      setNotifications((prev) => prev.map((item) => ({ ...item, is_read: true })));
+      setUnreadCount(0);
+    } catch {
+      // Ignore transient failures and keep dropdown interactive.
+    }
+  };
+
+  const handleMarkNotificationRead = async (notification: AppNotification) => {
+    if (notification.is_read) return;
+
+    try {
+      await notificationsApi.markRead(notification.id);
+      setNotifications((prev) => prev.map((item) => (
+        item.id === notification.id ? { ...item, is_read: true } : item
+      )));
+      setUnreadCount((prev) => Math.max(prev - 1, 0));
+    } catch {
+      // Ignore transient failures and keep dropdown interactive.
+    }
+  };
+
+  const getDashboardPath = () => {
+    if (!profile) return '/dashboard';
+    if (profile.role === 'admin') return '/admin';
+    if (profile.role === 'organizer') return '/org/dashboard';
+    return '/dashboard';
+  };
+
+  const navLinks = [
+    { label: 'About', path: '/about' },
+    { label: 'Tournaments', path: '/tournaments' },
+    { label: 'Leaderboards', path: '/leaderboard' },
+    { label: 'News', path: '/news' },
+  ];
+
+  const isActive = (path: string) => location.pathname.startsWith(path);
+  const websiteName = settings.website_name || 'ArenaDinner';
+  const websiteLogo = settings.website_logo;
+  const avatarUrl = profile?.avatar_url?.trim() ?? '';
+  const showAvatarImage = avatarUrl.length > 0 && !avatarLoadFailed;
+
+  return (
+    <nav className="fixed top-0 left-0 right-0 z-40 bg-[linear-gradient(180deg,rgba(11,14,20,0.96),rgba(10,12,18,0.92))] backdrop-blur-xl border-b border-arena-border/90 shadow-[0_14px_36px_-26px_rgba(0,0,0,0.9)]">
+      <div className="max-w-[1320px] mx-auto px-4 sm:px-6">
+        <div className="flex items-center justify-between h-16">
+          <div className="flex items-center gap-8">
+            <Link to="/" className="flex items-center gap-2.5 flex-shrink-0">
+              {websiteLogo ? (
+                <img
+                  src={websiteLogo}
+                  alt={websiteName}
+                  className="w-14 h-14 object-contain"
+                />
+              ) : (
+                <div className="w-14 h-14 arena-chamfer bg-gradient-to-br from-gold-500 to-gold-300 border border-gold-300/45 flex items-center justify-center shadow-[0_10px_24px_-14px_rgba(176,219,44,0.9)]">
+                  <Swords size={24} className="text-arena-bg" />
+                </div>
+              )}
+              <span className="arena-brand-title">{websiteName}</span>
+            </Link>
+
+            <div className="hidden md:flex items-center gap-1">
+              {navLinks.map((link) => (
+                <Link
+                  key={link.path}
+                  to={link.path}
+                  className={`
+                    arena-nav-link
+                    ${isActive(link.path) ? 'arena-nav-link-active' : 'arena-nav-link-idle'}
+                  `}
+                >
+                  {link.label}
+                </Link>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            {user ? (
+              <>
+                {(profileOpen || notificationsOpen) && (
+                  <div
+                    className="fixed inset-0 z-10"
+                    onClick={() => {
+                      setProfileOpen(false);
+                      setNotificationsOpen(false);
+                    }}
+                  />
+                )}
+
+                <div className="relative hidden sm:block">
+                  <button
+                    type="button"
+                    onClick={handleToggleNotifications}
+                    aria-label="View notifications"
+                    aria-haspopup="menu"
+                    aria-expanded={notificationsOpen}
+                    aria-controls="navbar-notification-menu"
+                    className="relative p-2 rounded-lg border border-transparent text-slate-400 hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-500/70"
+                  >
+                    <Bell size={20} />
+                    {unreadCount > 0 && (
+                      <>
+                        <span className="absolute top-1.5 right-1.5 w-2 h-2 bg-danger-500 rounded-full" />
+                        <span className="sr-only">{unreadCount} unread notifications</span>
+                      </>
+                    )}
+                  </button>
+
+                  {notificationsOpen && (
+                    <div
+                      id="navbar-notification-menu"
+                      className="absolute right-0 top-full mt-2 w-[23rem] arena-card border border-arena-border/95 shadow-modal z-20 overflow-hidden animate-slide-in-up motion-reduce:animate-none"
+                    >
+                      <div className="px-4 py-3 border-b border-arena-border flex items-center justify-between gap-3">
+                        <div>
+                          <p className="text-sm font-semibold text-white">Notifications</p>
+                          <p className="text-2xs text-slate-500">Stay updated with latest activity</p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleMarkAllRead}
+                          disabled={unreadCount === 0}
+                          className="text-xs font-medium text-gold-400 hover:text-gold-300 disabled:text-slate-600 disabled:cursor-not-allowed"
+                        >
+                          Mark all read
+                        </button>
+                      </div>
+
+                      <div className="max-h-80 overflow-y-auto">
+                        {notificationsLoading && notifications.length === 0 ? (
+                          <div className="px-4 py-6 text-sm text-slate-500">Loading notifications...</div>
+                        ) : notifications.length === 0 ? (
+                          <div className="px-4 py-6 text-sm text-slate-500">No notifications yet.</div>
+                        ) : (
+                          <ul className="divide-y divide-arena-border/70">
+                            {notifications.map((notification) => (
+                              <li key={notification.id}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void handleMarkNotificationRead(notification);
+                                  }}
+                                  className={`
+                                    w-full text-left px-4 py-3 transition-colors
+                                    ${notification.is_read
+                                      ? 'bg-transparent hover:bg-arena-hover/60'
+                                      : 'bg-danger-500/5 hover:bg-danger-500/10'}
+                                  `}
+                                >
+                                  <div className="flex items-start gap-2.5">
+                                    <span className="mt-0.5 flex-shrink-0">
+                                      {getNotificationIcon(notification.type)}
+                                    </span>
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-2">
+                                        <p className="text-sm font-semibold text-white truncate">{notification.title}</p>
+                                        {!notification.is_read && (
+                                          <span className="px-1.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 text-2xs font-semibold uppercase tracking-wide">
+                                            New
+                                          </span>
+                                        )}
+                                      </div>
+                                      <p className="text-xs text-slate-400 mt-0.5 line-clamp-2">{notification.message}</p>
+                                      <p className="text-2xs text-slate-500 mt-1">{formatNotificationTime(notification.created_at)}</p>
+                                    </div>
+                                  </div>
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileOpen(!profileOpen);
+                      setNotificationsOpen(false);
+                    }}
+                    aria-haspopup="menu"
+                    aria-expanded={profileOpen}
+                    aria-label="Open profile menu"
+                    className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg hover:bg-arena-hover transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-500/70"
+                  >
+                    {showAvatarImage ? (
+                      <img
+                        src={avatarUrl}
+                        alt={`${profile?.username ?? 'User'} avatar`}
+                        className="w-8 h-8 rounded-lg object-cover border border-arena-border/80"
+                        onError={() => setAvatarLoadFailed(true)}
+                      />
+                    ) : (
+                      <div className="w-8 h-8 arena-chamfer bg-gradient-to-br from-gold-500 to-gold-300 border border-gold-300/40 flex items-center justify-center text-arena-bg font-bold text-sm">
+                        {profile?.username?.[0]?.toUpperCase() ?? 'U'}
+                      </div>
+                    )}
+                    <div className="hidden sm:block text-left">
+                      <p className="text-sm font-semibold text-white leading-none">
+                        {profile?.username ?? 'Player'}
+                      </p>
+                      <p className="text-2xs text-slate-500 capitalize">{profile?.role ?? 'player'}</p>
+                    </div>
+                    <ChevronDown size={14} className="text-slate-500 hidden sm:block" />
+                  </button>
+
+                  {profileOpen && (
+                    <div className="absolute right-0 top-full mt-2 w-56 arena-card border border-arena-border/95 shadow-modal z-20 overflow-hidden animate-slide-in-up">
+                      <div className="px-4 py-3 border-b border-arena-border">
+                        <p className="text-sm font-semibold text-white">{profile?.username}</p>
+                        <div className="flex items-center gap-2 mt-1">
+                          <Badge variant={profile?.role === 'organizer' ? 'cyan' : 'gold'} size="sm">
+                            {profile?.role ?? 'player'}
+                          </Badge>
+                          <span className="text-xs text-slate-500">
+                            ₹{((profile?.wallet_balance ?? 0) / 100).toLocaleString()}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="py-1">
+                        <Link
+                          to={getDashboardPath()}
+                          onClick={() => setProfileOpen(false)}
+                          className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
+                        >
+                          <LayoutDashboard size={16} />
+                          Dashboard
+                        </Link>
+                        <Link
+                          to="/dashboard/wallet"
+                          onClick={() => setProfileOpen(false)}
+                          className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
+                        >
+                          <Wallet size={16} />
+                          Wallet
+                        </Link>
+                        <Link
+                          to="/dashboard/profile"
+                          onClick={() => setProfileOpen(false)}
+                          className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
+                        >
+                          <Settings size={16} />
+                          Settings
+                        </Link>
+                        <div className="border-t border-arena-border mt-1 pt-1">
+                          <button
+                            type="button"
+                            onClick={handleSignOut}
+                            className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-danger-400 hover:bg-danger-500/10 transition-colors"
+                          >
+                            <LogOut size={16} />
+                            Sign Out
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <div className="flex items-center gap-2">
+                <Link
+                  to="/auth/player/login"
+                  className="hidden sm:block px-4 py-2 text-[0.82rem] font-medium text-slate-300 border border-transparent arena-chamfer hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors uppercase tracking-[0.06em]"
+                >
+                  Sign In
+                </Link>
+                <Link
+                  to="/auth/player/register"
+                  className="px-4 py-2 text-[0.82rem] font-bold bg-gradient-to-r from-gold-500 to-gold-300 border border-gold-300/40 text-arena-bg arena-chamfer transition-colors shadow-[0_12px_28px_-16px_rgba(176,219,44,0.9)] hover:brightness-105 uppercase tracking-[0.06em]"
+                >
+                  Join Now
+                </Link>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="md:hidden p-2 rounded-lg border border-transparent text-slate-400 hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
+              onClick={() => setMenuOpen(!menuOpen)}
+              aria-label={menuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={menuOpen}
+              aria-controls="mobile-nav-menu"
+            >
+              {menuOpen ? <X size={20} /> : <Menu size={20} />}
+            </button>
+          </div>
+        </div>
+
+        {menuOpen && (
+          <div id="mobile-nav-menu" className="md:hidden border-t border-arena-border/90 py-3 animate-slide-in-up motion-reduce:animate-none">
+            {navLinks.map((link) => (
+              <Link
+                key={link.path}
+                to={link.path}
+                onClick={() => setMenuOpen(false)}
+                className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
+              >
+                <Trophy size={16} />
+                {link.label}
+              </Link>
+            ))}
+            {user && (
+              <Link
+                to={getDashboardPath()}
+                onClick={() => setMenuOpen(false)}
+                className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
+              >
+                <LayoutDashboard size={16} />
+                Dashboard
+              </Link>
+            )}
+          </div>
+        )}
+      </div>
+    </nav>
+  );
+}
