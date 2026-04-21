@@ -22,7 +22,7 @@ frontend/dist-ssr
 *.sw?
 .env
 backend/.venv/
-backend/db.sqlite3
+# backend/db.sqlite3
 backend/**/__pycache__/
 .codex
 .claude/
