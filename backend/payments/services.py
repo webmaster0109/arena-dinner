@@ -372,3 +372,339 @@ def get_cashfree_payout_service() -> CashfreePayoutService:
         env=settings.CASHFREE_ENV,
         api_version=settings.CASHFREE_PAYOUT_API_VERSION,
     )
+
+
+# ---------------------------------------------------------------------------
+# Cashfree Verification (KYC) — PAN + Aadhaar OTP
+# ---------------------------------------------------------------------------
+
+
+class CashfreeVerificationError(Exception):
+    """Raised when Cashfree Verification API interaction fails."""
+
+
+@dataclass(slots=True)
+class PANVerifyResult:
+    ref_id: str
+    pan_number: str
+    name_on_pan: str
+    is_valid: bool
+    raw: dict
+
+
+@dataclass(slots=True)
+class AadhaarOTPResult:
+    ref_id: str
+    status: str  # "OTP_SENT" or similar
+    raw: dict
+
+
+@dataclass(slots=True)
+class AadhaarVerifyResult:
+    ref_id: str
+    aadhaar_number_last4: str
+    name: str
+    dob: str
+    address: str
+    is_valid: bool
+    raw: dict
+
+
+class CashfreeVerificationService:
+    """
+    Wraps Cashfree Verification API v2.
+    Docs: https://docs.cashfree.com/docs/verification-suite-api
+    Production:  https://api.cashfree.com/verification
+    Sandbox:     https://sandbox.cashfree.com/verification
+    """
+
+    PROD_BASE_URL = "https://api.cashfree.com/verification"
+    SANDBOX_BASE_URL = "https://sandbox.cashfree.com/verification"
+    API_VERSION = "2023-08-01"
+
+    def __init__(self, *, app_id: str, secret_key: str, env: str = "SANDBOX"):
+        self.app_id = app_id.strip()
+        self.secret_key = secret_key.strip()
+        self.env = (env or "SANDBOX").upper()
+
+    @property
+    def base_url(self) -> str:
+        return self.PROD_BASE_URL if self.env == "PRODUCTION" else self.SANDBOX_BASE_URL
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.app_id and self.secret_key)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "x-api-version": self.API_VERSION,
+            "x-client-id": self.app_id,
+            "x-client-secret": self.secret_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def _request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not self.is_configured:
+            raise CashfreeVerificationError("Cashfree Verification credentials are not configured.")
+
+        body = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = request.Request(
+            url=f"{self.base_url}{path}",
+            data=body,
+            headers=self._headers(),
+            method=method,
+        )
+        try:
+            with request.urlopen(req, timeout=25) as resp:  # noqa: S310
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except error.HTTPError as exc:
+            raw_error = exc.read().decode("utf-8", errors="ignore")
+            detail = raw_error or f"Cashfree Verification failed with status {exc.code}."
+            try:
+                parsed = json.loads(raw_error)
+                if isinstance(parsed, dict):
+                    detail = str(
+                        parsed.get("message")
+                        or parsed.get("error_description")
+                        or parsed.get("detail")
+                        or detail
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            raise CashfreeVerificationError(detail) from exc
+        except error.URLError as exc:
+            raise CashfreeVerificationError("Unable to reach Cashfree Verification API.") from exc
+
+    # ------------------------------------------------------------------
+    # PAN Verification
+    # ------------------------------------------------------------------
+
+    def verify_pan(self, *, pan_number: str, name: str | None = None) -> PANVerifyResult:
+        """
+        Verify a PAN card via Cashfree Verification API.
+        POST /pan/verify
+        """
+        pan_number = pan_number.strip().upper()
+        import re
+        if not re.match(r"^[A-Z]{5}[0-9]{4}[A-Z]$", pan_number):
+            raise CashfreeVerificationError("Invalid PAN format. Must be like ABCDE1234F.")
+
+        payload: dict[str, Any] = {"pan": pan_number}
+        if name:
+            payload["name"] = name.strip()[:100]
+
+        data = self._request("POST", "/pan/verify", payload=payload)
+
+        # Cashfree Verification API response fields
+        ref_id = str(data.get("verificationId") or data.get("ref_id") or "")
+        is_valid = str(data.get("status") or "").upper() in {"SUCCESS", "VALID", "VERIFIED"}
+        name_on_pan = str(
+            data.get("name")
+            or data.get("name_on_pan")
+            or (data.get("data") or {}).get("name")
+            or ""
+        )
+        return PANVerifyResult(
+            ref_id=ref_id,
+            pan_number=pan_number,
+            name_on_pan=name_on_pan,
+            is_valid=is_valid,
+            raw=data,
+        )
+
+    # ------------------------------------------------------------------
+    # Aadhaar OTP Flow
+    # ------------------------------------------------------------------
+
+    def aadhaar_generate_otp(self, *, aadhaar_number: str) -> AadhaarOTPResult:
+        """
+        Step 1: Generate Aadhaar OTP.
+        POST /aadhaar/generateOtp
+        Returns a ref_id that must be used in verify_aadhaar_otp.
+        """
+        import re
+        aadhaar_clean = re.sub(r"\s", "", aadhaar_number)
+        if not re.match(r"^\d{12}$", aadhaar_clean):
+            raise CashfreeVerificationError("Aadhaar number must be exactly 12 digits.")
+
+        payload = {"aadhaar_number": aadhaar_clean}
+        data = self._request("POST", "/aadhaar/generateOtp", payload=payload)
+
+        ref_id = str(data.get("ref_id") or data.get("verificationId") or data.get("request_id") or "")
+        otp_status = str(data.get("status") or "OTP_SENT")
+        return AadhaarOTPResult(ref_id=ref_id, status=otp_status, raw=data)
+
+    def aadhaar_verify_otp(self, *, ref_id: str, otp: str) -> AadhaarVerifyResult:
+        """
+        Step 2: Verify Aadhaar OTP and retrieve masked details.
+        POST /aadhaar/verifyOtp
+        """
+        otp_clean = otp.strip()
+        if not otp_clean.isdigit() or len(otp_clean) not in {4, 6}:
+            raise CashfreeVerificationError("OTP must be 4 or 6 digits.")
+
+        payload = {"ref_id": ref_id, "otp": otp_clean}
+        data = self._request("POST", "/aadhaar/verifyOtp", payload=payload)
+
+        is_valid = str(data.get("status") or "").upper() in {"SUCCESS", "VALID", "VERIFIED"}
+        aadhaar_data: dict[str, Any] = data.get("data") or data
+
+        name = str(
+            aadhaar_data.get("name") or aadhaar_data.get("full_name") or ""
+        )
+        dob = str(aadhaar_data.get("dob") or aadhaar_data.get("date_of_birth") or "")
+        address_raw = aadhaar_data.get("address") or aadhaar_data.get("split_address") or ""
+        if isinstance(address_raw, dict):
+            address = ", ".join(str(v) for v in address_raw.values() if v)
+        else:
+            address = str(address_raw)
+        aadhaar_last4 = str(
+            aadhaar_data.get("masked_aadhaar_number") or aadhaar_data.get("aadhaar_number") or ""
+        )[-4:]
+
+        return AadhaarVerifyResult(
+            ref_id=ref_id,
+            aadhaar_number_last4=aadhaar_last4,
+            name=name,
+            dob=dob,
+            address=address[:500],
+            is_valid=is_valid,
+            raw=data,
+        )
+
+
+def get_cashfree_verification_service() -> CashfreeVerificationService:
+    return CashfreeVerificationService(
+        app_id=settings.CASHFREE_APP_ID,
+        secret_key=settings.CASHFREE_SECRET_KEY,
+        env=settings.CASHFREE_ENV,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cashfree Phone OTP Verification (used in KYC-off withdrawal flow)
+# Uses the same Verification Suite endpoint: POST /phone/otp/verify
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class PhoneOTPSendResult:
+    ref_id: str
+    status: str
+    raw: dict
+
+
+@dataclass(slots=True)
+class PhoneOTPVerifyResult:
+    ref_id: str
+    is_valid: bool
+    phone_number: str
+    raw: dict
+
+
+class CashfreePhoneOTPService:
+    """
+    Sends and verifies OTP to an Indian mobile number via Cashfree Verification Suite.
+    Reuses the same app_id/secret_key as the main verification service.
+    """
+
+    PROD_BASE_URL = "https://api.cashfree.com/verification"
+    SANDBOX_BASE_URL = "https://sandbox.cashfree.com/verification"
+    API_VERSION = "2023-08-01"
+
+    def __init__(self, *, app_id: str, secret_key: str, env: str = "SANDBOX"):
+        self.app_id = app_id.strip()
+        self.secret_key = secret_key.strip()
+        self.env = (env or "SANDBOX").upper()
+
+    @property
+    def base_url(self) -> str:
+        return self.PROD_BASE_URL if self.env == "PRODUCTION" else self.SANDBOX_BASE_URL
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.app_id and self.secret_key)
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "x-api-version": self.API_VERSION,
+            "x-client-id": self.app_id,
+            "x-client-secret": self.secret_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+    def _request(self, method: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.is_configured:
+            raise CashfreeVerificationError("Cashfree phone OTP credentials are not configured.")
+        body = json.dumps(payload).encode("utf-8")
+        req = request.Request(
+            url=f"{self.base_url}{path}",
+            data=body,
+            headers=self._headers(),
+            method=method,
+        )
+        try:
+            with request.urlopen(req, timeout=20) as resp:  # noqa: S310
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except error.HTTPError as exc:
+            raw_err = exc.read().decode("utf-8", errors="ignore")
+            detail = raw_err or f"Cashfree phone OTP failed with status {exc.code}."
+            try:
+                parsed = json.loads(raw_err)
+                if isinstance(parsed, dict):
+                    detail = str(
+                        parsed.get("message") or parsed.get("error_description") or parsed.get("detail") or detail
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+            raise CashfreeVerificationError(detail) from exc
+        except error.URLError as exc:
+            raise CashfreeVerificationError("Unable to reach Cashfree OTP API.") from exc
+
+    def send_otp(self, *, phone_number: str) -> PhoneOTPSendResult:
+        """
+        POST /phone/otp
+        Sends OTP to Indian mobile. phone_number must be 10-digit local or with +91.
+        """
+        import re
+        clean = re.sub(r"[\s\-\(\)]", "", phone_number)
+        if clean.startswith("+91"):
+            clean = clean[3:]
+        if clean.startswith("91") and len(clean) == 12:
+            clean = clean[2:]
+        if not re.match(r"^\d{10}$", clean):
+            raise CashfreeVerificationError("Phone number must be a valid 10-digit Indian mobile number.")
+
+        data = self._request("POST", "/phone/otp", {"phone": clean})
+        ref_id = str(data.get("ref_id") or data.get("verificationId") or data.get("request_id") or "")
+        otp_status = str(data.get("status") or "OTP_SENT")
+        return PhoneOTPSendResult(ref_id=ref_id, status=otp_status, raw=data)
+
+    def verify_otp(self, *, ref_id: str, otp: str, phone_number: str) -> PhoneOTPVerifyResult:
+        """
+        POST /phone/otp/verify
+        Verifies OTP against the ref_id from send_otp.
+        """
+        otp_clean = otp.strip()
+        if not otp_clean.isdigit() or len(otp_clean) not in {4, 6}:
+            raise CashfreeVerificationError("OTP must be 4 or 6 digits.")
+        data = self._request("POST", "/phone/otp/verify", {"ref_id": ref_id, "otp": otp_clean})
+        is_valid = str(data.get("status") or "").upper() in {"SUCCESS", "VALID", "VERIFIED"}
+        return PhoneOTPVerifyResult(
+            ref_id=ref_id,
+            is_valid=is_valid,
+            phone_number=phone_number,
+            raw=data,
+        )
+
+
+def get_cashfree_phone_otp_service() -> CashfreePhoneOTPService:
+    return CashfreePhoneOTPService(
+        app_id=settings.CASHFREE_APP_ID,
+        secret_key=settings.CASHFREE_SECRET_KEY,
+        env=settings.CASHFREE_ENV,
+    )

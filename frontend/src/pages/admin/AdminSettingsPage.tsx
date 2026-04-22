@@ -23,6 +23,8 @@ export function AdminSettingsPage() {
   const [tournamentsVisible, setTournamentsVisible] = useState(true);
   const [gstEnabled, setGstEnabled] = useState(false);
   const [gstPercentage, setGstPercentage] = useState('18');
+  const [kycEnabled, setKycEnabled] = useState(false);
+  const [withdrawalAdminUpi, setWithdrawalAdminUpi] = useState('');
   const [updatedAt, setUpdatedAt] = useState('');
 
   useEffect(() => {
@@ -40,6 +42,8 @@ export function AdminSettingsPage() {
         setTournamentsVisible(settings.tournaments_visible);
         setGstEnabled(settings.gst_enabled);
         setGstPercentage(String(settings.gst_percentage ?? 18));
+        setKycEnabled(settings.kyc_enabled ?? false);
+        setWithdrawalAdminUpi(settings.withdrawal_admin_upi ?? '');
         setUpdatedAt(settings.updated_at);
       } finally {
         if (active) setLoading(false);
@@ -70,6 +74,8 @@ export function AdminSettingsPage() {
         tournaments_visible: tournamentsVisible,
         gst_enabled: gstEnabled,
         gst_percentage: Number.parseFloat(gstPercentage) || 0,
+        kyc_enabled: kycEnabled,
+        withdrawal_admin_upi: withdrawalAdminUpi.trim() || null,
       });
       setUpdatedAt(updated.updated_at);
       await refreshSiteSettings();
@@ -177,6 +183,35 @@ export function AdminSettingsPage() {
                     onChange={(event) => setGstPercentage(event.target.value)}
                     placeholder="18"
                   />
+                </div>
+
+                <div className="rounded-xl border border-arena-border bg-arena-bg/40 p-4 space-y-3">
+                  <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Withdrawal / KYC Settings</p>
+                  <label className="flex items-center gap-3 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={kycEnabled}
+                      onChange={(event) => setKycEnabled(event.target.checked)}
+                      className="rounded border-arena-border bg-arena-surface w-4 h-4"
+                    />
+                    <span className="text-sm text-slate-300">
+                      Require full KYC (PAN + Aadhaar) before withdrawal
+                    </span>
+                  </label>
+                  <p className="text-2xs text-slate-500 ml-7">
+                    {kycEnabled
+                      ? 'Players must complete PAN and Aadhaar verification before they can withdraw winnings.'
+                      : 'Players verify their phone number via OTP and request withdrawal to the admin UPI below. Admin transfers manually.'}
+                  </p>
+                  {!kycEnabled && (
+                    <Input
+                      label="Admin UPI ID (shown to players when KYC is OFF)"
+                      placeholder="adminname@bank"
+                      value={withdrawalAdminUpi}
+                      onChange={(event) => setWithdrawalAdminUpi(event.target.value)}
+                      hint="Players will be shown this UPI ID to send their winning balance to. You transfer manually after reviewing the request."
+                    />
+                  )}
                 </div>
 
                 <div className="flex items-center justify-between pt-2">

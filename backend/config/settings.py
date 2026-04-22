@@ -49,6 +49,7 @@ INSTALLED_APPS = [
     "uploads.apps.UploadsConfig",
     "support.apps.SupportConfig",
     "anymail",
+    "kyc.apps.KycConfig",
 ]
 
 try:

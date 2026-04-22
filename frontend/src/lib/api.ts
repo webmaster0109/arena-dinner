@@ -475,6 +475,17 @@ export interface PlayerWalletData {
   };
   withdrawal_limits: PlayerWithdrawalLimits;
   withdrawals: PlayerWithdrawalRecord[];
+  // KYC / withdrawal gate fields
+  kyc_mode: 'full' | 'phone_only';
+  kyc_enabled: boolean;
+  kyc_status: string;
+  kyc_verified: boolean;
+  kyc_required: boolean;
+  phone_otp_supported?: boolean;
+  phone_verification_required: boolean;
+  phone_verified: boolean;
+  phone_verification_session_id?: string | null;
+  admin_upi: string | null;
   winning_history: Array<{
     id: string;
     amount: number;
@@ -538,6 +549,61 @@ export interface WithdrawalRequestPayload {
   bank_account_name?: string;
   bank_account_number?: string;
   bank_ifsc?: string;
+  // KYC-off mode: verified phone session ID
+  phone_session_id?: string;
+}
+
+// KYC types
+export type KYCStatus =
+  | 'not_started' | 'pan_submitted' | 'pan_verified' | 'pan_failed'
+  | 'aadhaar_otp_sent' | 'aadhaar_submitted' | 'aadhaar_verified' | 'aadhaar_failed'
+  | 'under_review' | 'verified' | 'rejected';
+
+export interface KYCProfile {
+  id: string;
+  status: KYCStatus;
+  pan_number: string | null;
+  pan_name: string | null;
+  pan_dob: string | null;
+  pan_verified_at: string | null;
+  aadhaar_number_last4: string | null;
+  aadhaar_name: string | null;
+  aadhaar_dob: string | null;
+  aadhaar_verified_at: string | null;
+  review_note: string | null;
+  reviewed_at: string | null;
+  rejection_reason: string | null;
+  rejected_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KYCStatusResponse {
+  kyc: KYCProfile;
+  is_verified: boolean;
+  next_step: string;
+  can_withdraw: boolean;
+}
+
+export interface PhoneVerificationSession {
+  id: string;
+  status: 'pending' | 'verified' | 'expired' | 'failed';
+  phone_masked: string;
+  verified_at: string | null;
+  expires_at: string;
+}
+
+export interface PhoneOTPRequestResponse {
+  detail: string;
+  session_id: string;
+  expires_in_minutes: number;
+}
+
+export interface PhoneOTPVerifyResponse {
+  detail: string;
+  verified: boolean;
+  session_id: string;
+  phone_number: string;
 }
 
 export interface AdminDashboardData {
@@ -784,6 +850,8 @@ export interface AdminPlatformSettings {
   tournaments_visible: boolean;
   gst_enabled: boolean;
   gst_percentage: number;
+  kyc_enabled: boolean;
+  withdrawal_admin_upi: string | null;
   updated_at: string;
 }
 
@@ -794,7 +862,15 @@ export interface PublicSiteSettings {
   maintenance_mode: boolean;
   gst_enabled: boolean;
   gst_percentage: number;
+  kyc_enabled: boolean;
+  withdrawal_admin_upi: string | null;
   updated_at: string;
+}
+
+export interface AdminSiteSettings extends PublicSiteSettings {
+  support_email: string | null;
+  registrations_enabled: boolean;
+  tournaments_visible: boolean;
 }
 
 export interface ImageUploadResponse {
@@ -1439,7 +1515,50 @@ export const dashboardsApi = {
     return apiRequest<{
       withdrawal_limits: PlayerWithdrawalLimits;
       withdrawals: PlayerWithdrawalRecord[];
+      kyc_mode: 'full' | 'phone_only';
+      kyc_enabled: boolean;
+      kyc_status: string;
+      kyc_verified: boolean;
+      kyc_required: boolean;
+      phone_otp_supported?: boolean;
+      phone_verification_required: boolean;
+      phone_verified: boolean;
+      phone_verification_session_id?: string | null;
+      admin_upi: string | null;
     }>('/dashboards/player/wallet/withdrawals/');
+  },
+  // KYC API
+  kycStatus() {
+    return apiRequest<KYCStatusResponse>('/kyc/status/');
+  },
+  kycVerifyPAN(pan_number: string) {
+    return apiRequest<{ detail: string; kyc: KYCProfile; next_step: string }>(
+      '/kyc/verify/pan/', { method: 'POST', body: JSON.stringify({ pan_number }) }
+    );
+  },
+  kycAadhaarOTPRequest(aadhaar_number: string) {
+    return apiRequest<{ detail: string; ref_id: string; kyc: KYCProfile; next_step: string }>(
+      '/kyc/verify/aadhaar/otp/request/', { method: 'POST', body: JSON.stringify({ aadhaar_number }) }
+    );
+  },
+  kycAadhaarOTPVerify(otp: string) {
+    return apiRequest<{ detail: string; kyc: KYCProfile; is_verified: boolean; can_withdraw: boolean }>(
+      '/kyc/verify/aadhaar/otp/verify/', { method: 'POST', body: JSON.stringify({ otp }) }
+    );
+  },
+  // Phone OTP (KYC-off withdrawal gate)
+  phoneOTPRequest(phone_number: string) {
+    return apiRequest<PhoneOTPRequestResponse>(
+      '/kyc/phone/otp/request/', { method: 'POST', body: JSON.stringify({ phone_number }) }
+    );
+  },
+  phoneOTPVerify(session_id: string, otp: string) {
+    return apiRequest<PhoneOTPVerifyResponse>(
+      '/kyc/phone/otp/verify/', { method: 'POST', body: JSON.stringify({ session_id, otp }) }
+    );
+  },
+  phoneVerificationStatus() {
+    return apiRequest<{ verified: boolean; session: PhoneVerificationSession | null }>('/kyc/phone/status/');
   },
   createWalletTopupOrder(amount: number) {
     return apiRequest<CashfreeOrderResponse>('/dashboards/wallet/topup/create-order/', {

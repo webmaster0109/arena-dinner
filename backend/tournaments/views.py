@@ -578,7 +578,11 @@ class TournamentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], permission_classes=[permissions.AllowAny])
     def teams(self, request, pk=None):
         tournament = self.get_object()
-        team_ids = Registration.objects.filter(tournament=tournament).values_list("team_id", flat=True)
+        team_ids = (
+            Registration.objects.filter(tournament=tournament)
+            .exclude(approval_status=Registration.ApprovalStatus.REJECTED)
+            .values_list("team_id", flat=True)
+        )
         teams = Team.objects.filter(id__in=team_ids).select_related("captain")
         serializer = TeamSerializer(teams, many=True)
         return Response(serializer.data)
@@ -823,10 +827,11 @@ class TournamentViewSet(viewsets.ModelViewSet):
 def refresh_tournament_slot_counts():
     # Utility kept for future cron/task integration.
     for tournament in Tournament.objects.all().iterator():
-        filled = Registration.objects.filter(
-            tournament=tournament,
-            approval_status=Registration.ApprovalStatus.APPROVED,
-        ).count()
+        filled = (
+            Registration.objects.filter(tournament=tournament)
+            .exclude(approval_status=Registration.ApprovalStatus.REJECTED)
+            .count()
+        )
         if tournament.filled_slots != filled:
             tournament.filled_slots = filled
             tournament.save(update_fields=["filled_slots", "updated_at"])

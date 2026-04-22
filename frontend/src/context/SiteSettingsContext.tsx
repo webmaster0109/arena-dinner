@@ -18,6 +18,8 @@ const defaultSettings: PublicSiteSettings = {
   maintenance_mode: false,
   gst_enabled: false,
   gst_percentage: 18,
+  kyc_enabled: false,
+  withdrawal_admin_upi: null,
   updated_at: '',
 };
 

@@ -67,13 +67,12 @@ export function AppFooter() {
 
         <div className="mt-10 pt-6 border-t border-arena-border/80 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
           <p className="text-[11px] uppercase tracking-[0.22em] text-slate-600 font-mono">
-            © {year} {websiteName.toUpperCase()} · BENGALURU · INDIA
+            © {year} {websiteName.toUpperCase()} · INDIA
           </p>
           <div className="flex items-center gap-6 text-[11px] uppercase tracking-[0.2em] text-slate-500 font-mono">
             <a href="#" className="hover:text-slate-300 transition-colors">Terms</a>
             <a href="#" className="hover:text-slate-300 transition-colors">Privacy</a>
             <a href="#" className="hover:text-slate-300 transition-colors">Fair Play</a>
-            <a href="#" className="hover:text-slate-300 transition-colors">18+</a>
           </div>
         </div>
       </div>

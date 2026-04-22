@@ -26,6 +26,7 @@ from payments.invoicing import calculate_payment_pricing, generate_and_send_invo
 from payments.services import (
     CashfreePayoutError,
     CashfreeServiceError,
+    get_cashfree_phone_otp_service,
     get_cashfree_payout_service,
     get_cashfree_service,
 )
@@ -361,7 +362,10 @@ def _validate_registration_preconditions(*, user: User, tournament: Tournament, 
     if Registration.objects.filter(tournament=tournament, team=captain_team).exists():
         raise serializers.ValidationError("Your team is already registered in this tournament.")
 
-    if Registration.objects.filter(tournament=tournament).count() >= tournament.total_slots:
+    occupied_slots = Registration.objects.filter(tournament=tournament).exclude(
+        approval_status=Registration.ApprovalStatus.REJECTED
+    ).count()
+    if occupied_slots >= tournament.total_slots:
         raise serializers.ValidationError("Tournament slots are full.")
 
 
@@ -732,12 +736,11 @@ class PlayerTournamentRegistrationView(APIView):
                     )
                     payment_tx.save(update_fields=["metadata"])
 
-                approved_count = Registration.objects.filter(
-                    tournament=tournament,
-                    approval_status=Registration.ApprovalStatus.APPROVED,
+                occupied_slots = Registration.objects.filter(tournament=tournament).exclude(
+                    approval_status=Registration.ApprovalStatus.REJECTED
                 ).count()
-                if tournament.filled_slots != approved_count:
-                    tournament.filled_slots = approved_count
+                if tournament.filled_slots != occupied_slots:
+                    tournament.filled_slots = occupied_slots
                     tournament.save(update_fields=["filled_slots", "updated_at"])
         except serializers.ValidationError as exc:
             return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
@@ -964,12 +967,11 @@ class OrganizerRegistrationDecisionView(APIView):
         registration.approval_status = approval_status
         registration.save(update_fields=["approval_status"])
 
-        approved_count = Registration.objects.filter(
-            tournament=tournament,
-            approval_status=Registration.ApprovalStatus.APPROVED,
+        occupied_slots = Registration.objects.filter(tournament=tournament).exclude(
+            approval_status=Registration.ApprovalStatus.REJECTED,
         ).count()
-        if tournament.filled_slots != approved_count:
-            tournament.filled_slots = approved_count
+        if tournament.filled_slots != occupied_slots:
+            tournament.filled_slots = occupied_slots
             tournament.save(update_fields=["filled_slots", "updated_at"])
 
         if (
@@ -1605,7 +1607,7 @@ class PlayerTeamJoinRequestDecisionView(APIView):
                 id=join_request_id,
                 team=team,
                 status=TeamJoinRequest.Status.PENDING,
-            ).select_related("player", "team", "reviewed_by").first()
+            ).select_related("player", "team").first()
             if join_request is None:
                 return Response(
                     {"detail": "Join request is no longer pending."},
@@ -1886,7 +1888,7 @@ class PlayerTeamInvitationRespondView(APIView):
                 id=invitation_id,
                 invited_user=request.user,
                 status=TeamJoinInvitation.Status.PENDING,
-            ).select_related("team", "invited_user", "invited_by", "team__captain", "team__tournament").first()
+            ).select_related("team", "invited_user", "invited_by", "team__captain").first()
             if invitation is None:
                 return Response(
                     {"detail": "Invitation is no longer pending."},
@@ -2099,6 +2101,30 @@ class PlayerWalletView(APIView):
             .order_by("-requested_at")[:40]
         )
         withdrawal_snapshot = _withdrawal_usage_snapshot(user)
+        setting = PlatformSetting.singleton()
+        kyc_enabled = bool(setting.kyc_enabled)
+        phone_otp_supported = bool(get_cashfree_phone_otp_service().is_configured)
+
+        from kyc.models import KYCProfile, PhoneVerification
+
+        try:
+            kyc = user.kyc_profile
+            kyc_status = kyc.status
+            kyc_verified = bool(kyc.is_verified)
+        except KYCProfile.DoesNotExist:
+            kyc_status = KYCProfile.Status.NOT_STARTED
+            kyc_verified = False
+
+        latest_verified_phone = (
+            PhoneVerification.objects.filter(
+                user=user,
+                status=PhoneVerification.Status.VERIFIED,
+            )
+            .order_by("-verified_at")
+            .first()
+        )
+        phone_verified = latest_verified_phone is not None
+        phone_verification_session_id = str(latest_verified_phone.id) if latest_verified_phone else None
 
         winning_history_qs = (
             settled_qs.filter(type=Transaction.Type.PRIZE_PAYOUT)
@@ -2119,6 +2145,16 @@ class PlayerWalletView(APIView):
                 },
                 "withdrawal_limits": _withdrawal_limits_payload(withdrawal_snapshot),
                 "topup_enabled": bool(get_cashfree_service().is_configured),
+                "kyc_mode": "full" if kyc_enabled else "phone_only",
+                "kyc_enabled": kyc_enabled,
+                "kyc_status": kyc_status,
+                "kyc_verified": kyc_verified,
+                "kyc_required": kyc_enabled and not kyc_verified,
+                "phone_otp_supported": phone_otp_supported,
+                "phone_verification_required": (not kyc_enabled) and phone_otp_supported,
+                "phone_verified": phone_verified,
+                "phone_verification_session_id": phone_verification_session_id,
+                "admin_upi": setting.withdrawal_admin_upi if not kyc_enabled else None,
                 "withdrawals": WithdrawalRequestSerializer(withdrawals, many=True).data,
                 "winning_history": [
                     {
@@ -2434,14 +2470,103 @@ class PlayerWithdrawalRequestView(APIView):
             .order_by("-requested_at")[:40]
         )
         snapshot = _withdrawal_usage_snapshot(request.user)
+        setting = PlatformSetting.singleton()
+        kyc_enabled = bool(setting.kyc_enabled)
+        phone_otp_supported = bool(get_cashfree_phone_otp_service().is_configured)
+
+        from kyc.models import KYCProfile, PhoneVerification
+        try:
+            kyc = request.user.kyc_profile
+            kyc_status = kyc.status
+            kyc_verified = kyc.is_verified
+        except KYCProfile.DoesNotExist:
+            kyc_status = KYCProfile.Status.NOT_STARTED
+            kyc_verified = False
+
+        # Most-recent verified phone session
+        phone_verified = PhoneVerification.objects.filter(
+            user=request.user, status=PhoneVerification.Status.VERIFIED
+        ).order_by("-verified_at").first()
+
         return Response(
             {
                 "withdrawal_limits": _withdrawal_limits_payload(snapshot),
                 "withdrawals": WithdrawalRequestSerializer(withdrawals, many=True).data,
+                # KYC mode info
+                "kyc_mode": "full" if kyc_enabled else "phone_only",
+                "kyc_enabled": kyc_enabled,
+                "kyc_status": kyc_status,
+                "kyc_verified": kyc_verified,
+                "kyc_required": kyc_enabled and not kyc_verified,
+                "phone_otp_supported": phone_otp_supported,
+                "phone_verification_required": (not kyc_enabled) and phone_otp_supported,
+                "phone_verified": phone_verified is not None,
+                "phone_verification_session_id": str(phone_verified.id) if phone_verified else None,
+                "admin_upi": setting.withdrawal_admin_upi if not kyc_enabled else None,
             }
         )
 
     def post(self, request):
+        from kyc.models import KYCProfile, PhoneVerification
+
+        setting = PlatformSetting.singleton()
+        kyc_enabled = bool(setting.kyc_enabled)
+        phone_otp_supported = bool(get_cashfree_phone_otp_service().is_configured)
+
+        if kyc_enabled:
+            # Full KYC gate — PAN + Aadhaar must be VERIFIED
+            try:
+                kyc = request.user.kyc_profile
+            except KYCProfile.DoesNotExist:
+                kyc = None
+            if kyc is None or not kyc.is_verified:
+                kyc_status = kyc.status if kyc else KYCProfile.Status.NOT_STARTED
+                return Response(
+                    {
+                        "detail": (
+                            "KYC verification is required before withdrawing winnings. "
+                            "Please complete your PAN + Aadhaar verification."
+                        ),
+                        "kyc_status": kyc_status,
+                        "kyc_required": True,
+                        "kyc_mode": "full",
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+        else:
+            # KYC-off mode — phone OTP must be verified (session valid from this request)
+            pv = None
+            if phone_otp_supported:
+                phone_session_id = str(request.data.get("phone_session_id") or "").strip()
+                if not phone_session_id:
+                    return Response(
+                        {
+                            "detail": "Phone verification is required before withdrawing. Please verify your phone number first.",
+                            "phone_verification_required": True,
+                            "phone_otp_supported": True,
+                            "kyc_mode": "phone_only",
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+                pv = (
+                    PhoneVerification.objects.filter(
+                        id=phone_session_id,
+                        user=request.user,
+                        status=PhoneVerification.Status.VERIFIED,
+                    )
+                    .first()
+                )
+                if pv is None:
+                    return Response(
+                        {
+                            "detail": "Invalid or unverified phone session. Please complete phone OTP verification first.",
+                            "phone_verification_required": True,
+                            "phone_otp_supported": True,
+                            "kyc_mode": "phone_only",
+                        },
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
         amount_raw = request.data.get("amount")
         try:
             amount = int(amount_raw)
@@ -2449,13 +2574,35 @@ class PlayerWithdrawalRequestView(APIView):
             return Response({"detail": "amount must be an integer."}, status=status.HTTP_400_BAD_REQUEST)
 
         payout_method = str(request.data.get("payout_method") or "").strip().lower()
-        if payout_method not in {"upi", "bank"}:
+        # KYC-off mode: only UPI is allowed (admin manual transfer)
+        allowed_methods = {"upi", "bank"} if kyc_enabled else {"upi"}
+        if payout_method not in allowed_methods:
             return Response(
-                {"detail": "payout_method must be either 'upi' or 'bank'."},
+                {
+                    "detail": (
+                        "payout_method must be either 'upi' or 'bank'."
+                        if kyc_enabled
+                        else "Only UPI payout is supported. Please enter your UPI ID."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        payout_details: dict[str, str] = {"method": payout_method}
+        payout_details: dict[str, str] = {
+            "method": payout_method,
+            "kyc_mode": "full" if kyc_enabled else "phone_only",
+        }
+        if not kyc_enabled:
+            # Store the admin UPI so admin knows where player expects the transfer
+            admin_upi = setting.withdrawal_admin_upi or ""
+            if admin_upi:
+                payout_details["admin_upi"] = admin_upi
+            # Record the verified phone session
+            if pv is not None:
+                payout_details["verified_phone"] = f"+91-XXXXXX{pv.phone_number[-4:]}"
+            elif not phone_otp_supported:
+                payout_details["phone_verification"] = "skipped_unavailable"
+
         if payout_method == "upi":
             upi_id = str(request.data.get("upi_id") or "").strip()
             if not upi_id:
@@ -2700,10 +2847,11 @@ class AdminWithdrawalActionView(APIView):
             if action == WithdrawalRequest.Status.APPROVED:
                 transfer_meta: dict[str, object] = {}
                 payout_service = get_cashfree_payout_service()
-                if payout_service.is_configured and not payout_reference:
+                payout_details = dict((withdrawal.metadata or {}).get("payout_details") or {})
+                kyc_mode = str(payout_details.get("kyc_mode") or "").lower()
+                should_auto_payout = kyc_mode != "phone_only"
+                if payout_service.is_configured and not payout_reference and should_auto_payout:
                     try:
-                        wmeta = dict(withdrawal.metadata or {})
-                        payout_details = dict(wmeta.get("payout_details") or {})
                         method = str(payout_details.get("method") or "").lower()
                         beneficiary_id = f"PLY{str(player.id).replace('-', '')[:30]}"
                         bene_kwargs: dict[str, object] = {
@@ -3525,6 +3673,8 @@ class PlatformSettingSerializer(serializers.ModelSerializer):
             "tournaments_visible",
             "gst_enabled",
             "gst_percentage",
+            "kyc_enabled",
+            "withdrawal_admin_upi",
             "updated_at",
         ]
 
@@ -3547,6 +3697,8 @@ class PublicSiteSettingSerializer(serializers.ModelSerializer):
             "maintenance_mode",
             "gst_enabled",
             "gst_percentage",
+            "kyc_enabled",
+            "withdrawal_admin_upi",
             "updated_at",
         ]
 

@@ -54,7 +54,7 @@ export function useReferrals(): UseReferralsReturn {
   const pendingCount = referrals.filter((referral) => referral.status === 'pending').length;
 
   const shareUrl = referralCode
-    ? `${window.location.origin}/register?ref=${referralCode.code}`
+    ? `${window.location.origin}/auth/player/register?ref=${referralCode.code}`
     : '';
 
   return {

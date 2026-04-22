@@ -179,7 +179,7 @@ export function PlayerTeamPage() {
   };
 
   const buildInviteMessage = (contactHint: string) => {
-    const registerUrl = `${window.location.origin}/register${referralCode ? `?ref=${encodeURIComponent(referralCode)}` : ''}`;
+    const registerUrl = `${window.location.origin}/auth/player/register${referralCode ? `?ref=${encodeURIComponent(referralCode)}` : ''}`;
     return [
       `Join ${websiteName} and my esports team!`,
       `Register here: ${registerUrl}`,

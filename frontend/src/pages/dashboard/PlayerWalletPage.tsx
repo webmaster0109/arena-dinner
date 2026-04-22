@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowDownToLine, ArrowUpRight, Trophy, Wallet } from 'lucide-react';
+import { ArrowDownToLine, ArrowUpRight, CheckCircle, Phone, ShieldCheck, Trophy, Wallet } from 'lucide-react';
 import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { AccordionCard } from '../../components/ui/AccordionCard';
@@ -113,6 +113,16 @@ export function PlayerWalletPage() {
   const [withdrawBankAccountNumber, setWithdrawBankAccountNumber] = useState('');
   const [withdrawBankIfsc, setWithdrawBankIfsc] = useState('');
 
+  // Phone OTP state (for KYC-off mode)
+  const [phoneOtpStep, setPhoneOtpStep] = useState<'idle' | 'sending' | 'pending' | 'verifying' | 'verified'>('idle');
+  const [phoneNumber, setPhoneNumber] = useState('');
+  const [phoneOtp, setPhoneOtp] = useState('');
+  const [phoneSessionId, setPhoneSessionId] = useState<string | null>(null);
+
+  const phoneOtpSupported = Boolean(data?.phone_otp_supported);
+  const isPhoneVerified = phoneOtpStep === 'verified' || Boolean(data?.phone_verified);
+  const effectivePhoneSessionId = phoneSessionId ?? data?.phone_verification_session_id ?? null;
+
   const loadWallet = async (activeRef?: { active: boolean }) => {
     const response = await dashboardsApi.playerWallet();
     if (!activeRef || activeRef.active) {
@@ -135,6 +145,16 @@ export function PlayerWalletPage() {
       activeRef.active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (data?.kyc_enabled) return;
+    if (data?.phone_verified) {
+      setPhoneOtpStep((prev) => (prev === 'verified' ? prev : 'verified'));
+      if (data.phone_verification_session_id) {
+        setPhoneSessionId((prev) => prev ?? data.phone_verification_session_id ?? null);
+      }
+    }
+  }, [data?.kyc_enabled, data?.phone_verified, data?.phone_verification_session_id]);
 
   const handleWalletTopup = async () => {
     const amount = Number.parseInt(topupAmount, 10);
@@ -229,23 +249,29 @@ export function PlayerWalletPage() {
     if (withdrawPaise > withdrawalLimits.max_per_request) return 'Maximum withdrawal per request is ₹10,000.';
     if (withdrawPaise > withdrawalLimits.remaining_today) return 'Amount exceeds today\'s remaining withdrawal limit.';
     if (withdrawPaise > (data?.winning_balance ?? 0)) return 'Insufficient winning balance.';
-    if (withdrawMethod === 'upi') {
-      const upi = withdrawUpiId.trim();
-      if (!upi) return 'Enter your UPI ID for payout.';
-      if (!/^[A-Za-z0-9.\-_]{2,}@[A-Za-z]{2,}$/.test(upi)) return 'Enter a valid UPI ID (example: name@bank).';
-      return null;
+    if (!data?.kyc_enabled && phoneOtpSupported && !isPhoneVerified) {
+      return 'Verify your phone number with OTP before requesting withdrawal.';
     }
-    if (!withdrawBankAccountName.trim()) return 'Enter account holder name.';
-    const bankAccount = withdrawBankAccountNumber.trim().replace(/\s+/g, '');
-    if (!/^\d{9,18}$/.test(bankAccount)) return 'Enter a valid bank account number (9-18 digits).';
-    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(withdrawBankIfsc.trim().toUpperCase())) return 'Enter a valid IFSC code.';
+    // UPI is always required (it's the only option in KYC-off mode)
+    const upi = withdrawUpiId.trim();
+    if (!upi) return 'Enter your UPI ID for payout.';
+    if (!/^[A-Za-z0-9.\-_]{2,}@[A-Za-z]{2,}$/.test(upi)) return 'Enter a valid UPI ID (example: name@bank).';
+    if (data?.kyc_enabled && withdrawMethod === 'bank') {
+      if (!withdrawBankAccountName.trim()) return 'Enter account holder name.';
+      const bankAccount = withdrawBankAccountNumber.trim().replace(/\s+/g, '');
+      if (!/^\d{9,18}$/.test(bankAccount)) return 'Enter a valid bank account number (9-18 digits).';
+      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(withdrawBankIfsc.trim().toUpperCase())) return 'Enter a valid IFSC code.';
+    }
     return null;
   }, [
     withdrawPaise,
     withdrawalLimits,
     data?.winning_balance,
+    data?.kyc_enabled,
     withdrawMethod,
     withdrawUpiId,
+    phoneOtpSupported,
+    isPhoneVerified,
     withdrawBankAccountName,
     withdrawBankAccountNumber,
     withdrawBankIfsc,
@@ -266,6 +292,7 @@ export function PlayerWalletPage() {
         bank_account_name: withdrawMethod === 'bank' ? withdrawBankAccountName.trim() : undefined,
         bank_account_number: withdrawMethod === 'bank' ? withdrawBankAccountNumber.trim().replace(/\s+/g, '') : undefined,
         bank_ifsc: withdrawMethod === 'bank' ? withdrawBankIfsc.trim().toUpperCase() : undefined,
+        phone_session_id: phoneOtpSupported ? effectivePhoneSessionId ?? undefined : undefined,
       });
       notify('success', 'Withdrawal requested', response.detail);
       await Promise.all([loadWallet(), refreshProfile()]);
@@ -273,6 +300,53 @@ export function PlayerWalletPage() {
       notify('warning', 'Withdrawal failed', error instanceof Error ? error.message : 'Unable to request withdrawal');
     } finally {
       setWithdrawLoading(false);
+    }
+  };
+
+  const handlePhoneOTPRequest = async () => {
+    const phone = phoneNumber.trim();
+    if (!/^\d{10}$/.test(phone)) {
+      notify('warning', 'Invalid number', 'Enter a valid 10-digit mobile number.');
+      return;
+    }
+    setPhoneOtpStep('sending');
+    try {
+      const result = await dashboardsApi.phoneOTPRequest(phone);
+      setPhoneSessionId(result.session_id);
+      setPhoneOtpStep('pending');
+      notify('success', 'OTP sent', `A verification code has been sent to ${phone}.`);
+    } catch (error) {
+      setPhoneOtpStep('idle');
+      notify('warning', 'OTP send failed', error instanceof Error ? error.message : 'Unable to send OTP.');
+    }
+  };
+
+  const handlePhoneOTPVerify = async () => {
+    const otp = phoneOtp.trim();
+    if (!/^\d{4,6}$/.test(otp)) {
+      notify('warning', 'Invalid OTP', 'Enter the 4-6 digit OTP you received.');
+      return;
+    }
+    setPhoneOtpStep('verifying');
+    try {
+      let sessionId = effectivePhoneSessionId;
+      if (!sessionId) {
+        const status = await dashboardsApi.phoneVerificationStatus();
+        sessionId = status.session?.id ?? null;
+      }
+      if (!sessionId) throw new Error('No active OTP session found. Please request a new OTP.');
+      const result = await dashboardsApi.phoneOTPVerify(sessionId, otp);
+      if (result.verified) {
+        setPhoneSessionId(result.session_id);
+        setPhoneOtpStep('verified');
+        notify('success', 'Phone verified', 'Your phone number has been verified. You can now request withdrawal.');
+      } else {
+        setPhoneOtpStep('pending');
+        notify('warning', 'Incorrect OTP', 'The code you entered is wrong. Please try again.');
+      }
+    } catch (error) {
+      setPhoneOtpStep('pending');
+      notify('warning', 'Verification failed', error instanceof Error ? error.message : 'Unable to verify OTP.');
     }
   };
 
@@ -374,7 +448,18 @@ export function PlayerWalletPage() {
 
         <Card>
           <CardHeader>
-            <h2 className="font-display text-lg font-bold text-white">Withdraw Winnings</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="font-display text-lg font-bold text-white">Withdraw Winnings</h2>
+              {data?.kyc_enabled ? (
+                <span className="text-2xs uppercase tracking-wider px-2 py-0.5 rounded-full border border-cyan-500/40 text-cyan-400 bg-cyan-500/10">
+                  KYC Required
+                </span>
+              ) : (
+                <span className="text-2xs uppercase tracking-wider px-2 py-0.5 rounded-full border border-slate-600 text-slate-400 bg-slate-700/30">
+                  {phoneOtpSupported ? 'Phone OTP' : 'Direct UPI'}
+                </span>
+              )}
+            </div>
           </CardHeader>
           <CardBody className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
@@ -396,80 +481,195 @@ export function PlayerWalletPage() {
               </div>
             </div>
 
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
-              <div className="flex-1">
-                <Input
-                  label="Withdrawal Amount (₹)"
-                  type="number"
-                  min={300}
-                  max={10000}
-                  step={1}
-                  value={withdrawAmount}
-                  onChange={(event) => setWithdrawAmount(event.target.value)}
-                  placeholder="300"
-                  hint="Allowed per request: ₹300 to ₹10,000"
-                />
-              </div>
-              <div className="w-full sm:w-56">
-                <Select
-                  label="Payout Method"
-                  value={withdrawMethod}
-                  onChange={(event) => setWithdrawMethod(event.target.value as 'upi' | 'bank')}
-                  options={[
-                    { value: 'upi', label: 'UPI' },
-                    { value: 'bank', label: 'Bank Account' },
-                  ]}
-                />
-              </div>
-            </div>
-
-            {withdrawMethod === 'upi' ? (
-              <Input
-                label="UPI ID"
-                placeholder="example@okaxis"
-                value={withdrawUpiId}
-                onChange={(event) => setWithdrawUpiId(event.target.value)}
-                hint="Approved withdrawals will be sent to this UPI ID."
-              />
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <Input
-                  label="Account Holder Name"
-                  placeholder="Name as per bank"
-                  value={withdrawBankAccountName}
-                  onChange={(event) => setWithdrawBankAccountName(event.target.value)}
-                />
-                <Input
-                  label="Account Number"
-                  placeholder="9-18 digits"
-                  value={withdrawBankAccountNumber}
-                  onChange={(event) => setWithdrawBankAccountNumber(event.target.value)}
-                />
-                <Input
-                  label="IFSC Code"
-                  placeholder="HDFC0001234"
-                  value={withdrawBankIfsc}
-                  onChange={(event) => setWithdrawBankIfsc(event.target.value.toUpperCase())}
-                />
+            {/* KYC-ON: full KYC gate */}
+            {data?.kyc_enabled && !data.kyc_verified && (
+              <div className="rounded-xl border border-warning-500/30 bg-warning-500/10 p-4 flex items-start gap-3">
+                <ShieldCheck size={20} className="text-warning-400 mt-0.5 shrink-0" />
+                <div className="space-y-2">
+                  <p className="text-sm text-warning-300 font-semibold">KYC Verification Required</p>
+                  <p className="text-xs text-slate-400">
+                    You must complete PAN and Aadhaar verification before you can withdraw winnings.
+                    {data.kyc_status && ` Current status: ${data.kyc_status}.`}
+                  </p>
+                  <Button onClick={() => window.location.href = '/dashboard/kyc'}>
+                    Complete KYC Verification
+                  </Button>
+                </div>
               </div>
             )}
 
-            <div className="flex items-stretch sm:items-end gap-3">
-              <Button
-                onClick={handleRequestWithdrawal}
-                loading={withdrawLoading}
-                disabled={Boolean(withdrawalDisableReason)}
-                title={withdrawalDisableReason ?? ''}
-              >
-                Request Withdrawal
-              </Button>
-            </div>
+            {/* KYC-OFF: phone OTP gate */}
+            {!data?.kyc_enabled && phoneOtpSupported && data?.phone_verification_required && !isPhoneVerified && (
+              <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-4 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Phone size={18} className="text-cyan-400" />
+                  <p className="text-sm text-cyan-300 font-semibold">Verify Your Phone Number</p>
+                </div>
+                <p className="text-xs text-slate-400">
+                  A one-time OTP will be sent to your mobile number to confirm your identity before withdrawal.
+                </p>
+                {phoneOtpStep === 'idle' || phoneOtpStep === 'sending' ? (
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+                    <div className="flex-1">
+                      <Input
+                        label="Mobile Number"
+                        type="tel"
+                        placeholder="10-digit number"
+                        value={phoneNumber}
+                        onChange={(e) => setPhoneNumber(e.target.value)}
+                        maxLength={10}
+                      />
+                    </div>
+                    <Button
+                      onClick={handlePhoneOTPRequest}
+                      loading={phoneOtpStep === 'sending'}
+                    >
+                      Send OTP
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+                    <div className="flex-1">
+                      <Input
+                        label="Enter OTP"
+                        type="text"
+                        inputMode="numeric"
+                        placeholder="4-6 digit code"
+                        value={phoneOtp}
+                        onChange={(e) => setPhoneOtp(e.target.value)}
+                        maxLength={6}
+                        hint={`OTP sent to ${phoneNumber}`}
+                      />
+                    </div>
+                    <Button
+                      onClick={handlePhoneOTPVerify}
+                      loading={phoneOtpStep === 'verifying'}
+                    >
+                      Verify OTP
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      onClick={() => { setPhoneOtpStep('idle'); setPhoneOtp(''); }}
+                    >
+                      Resend
+                    </Button>
+                  </div>
+                )}
+              </div>
+            )}
 
-            <p className="text-xs text-slate-500">
-              {formatCurrency(withdrawalLimits.remaining_today)} remaining today • {withdrawalLimits.remaining_attempts_today} withdrawal attempts left
-            </p>
-            {withdrawalDisableReason && (
-              <p className="text-xs text-warning-400">{withdrawalDisableReason}</p>
+            {/* Phone verified banner */}
+            {!data?.kyc_enabled && phoneOtpSupported && isPhoneVerified && (
+              <div className="rounded-xl border border-success-500/30 bg-success-500/10 p-3 flex items-center gap-2">
+                <CheckCircle size={16} className="text-success-400" />
+                <p className="text-sm text-success-300">Phone number verified. You can now submit your withdrawal request below.</p>
+              </div>
+            )}
+
+            {!data?.kyc_enabled && !phoneOtpSupported && (
+              <div className="rounded-xl border border-warning-500/30 bg-warning-500/10 p-3">
+                <p className="text-xs text-warning-300">
+                  Phone OTP verification is currently unavailable. You can still submit a UPI withdrawal request directly for admin review.
+                </p>
+              </div>
+            )}
+
+            {/* Admin UPI info (KYC-off) */}
+            {!data?.kyc_enabled && data?.admin_upi && (
+              <div className="rounded-xl border border-arena-border bg-arena-bg/60 p-3 space-y-1">
+                <p className="text-2xs uppercase tracking-wider text-slate-500">Withdrawal Info</p>
+                <p className="text-xs text-slate-400">
+                  Your withdrawal request will be reviewed by the admin. Winnings will be transferred to your UPI ID manually within 24 hours.
+                </p>
+                <p className="text-xs text-slate-500">
+                  Admin UPI: <span className="text-cyan-300 font-mono">{data.admin_upi}</span>
+                </p>
+              </div>
+            )}
+
+            {/* Withdrawal form — shown when gate is passed */}
+            {(data?.kyc_enabled ? data.kyc_verified : (phoneOtpSupported ? isPhoneVerified : true)) && (
+              <>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
+                  <div className="flex-1">
+                    <Input
+                      label="Withdrawal Amount (₹)"
+                      type="number"
+                      min={300}
+                      max={10000}
+                      step={1}
+                      value={withdrawAmount}
+                      onChange={(event) => setWithdrawAmount(event.target.value)}
+                      placeholder="300"
+                      hint="Allowed per request: ₹300 to ₹10,000"
+                    />
+                  </div>
+                  {data?.kyc_enabled && (
+                    <div className="w-full sm:w-56">
+                      <Select
+                        label="Payout Method"
+                        value={withdrawMethod}
+                        onChange={(event) => setWithdrawMethod(event.target.value as 'upi' | 'bank')}
+                        options={[
+                          { value: 'upi', label: 'UPI' },
+                          { value: 'bank', label: 'Bank Account' },
+                        ]}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {(!data?.kyc_enabled || withdrawMethod === 'upi') && (
+                  <Input
+                    label="Your UPI ID"
+                    placeholder="example@okaxis"
+                    value={withdrawUpiId}
+                    onChange={(event) => setWithdrawUpiId(event.target.value)}
+                    hint={data?.kyc_enabled ? 'Approved withdrawals will be sent to this UPI ID.' : 'Enter your UPI ID — admin will transfer the amount here.'}
+                  />
+                )}
+
+                {data?.kyc_enabled && withdrawMethod === 'bank' && (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <Input
+                      label="Account Holder Name"
+                      placeholder="Name as per bank"
+                      value={withdrawBankAccountName}
+                      onChange={(event) => setWithdrawBankAccountName(event.target.value)}
+                    />
+                    <Input
+                      label="Account Number"
+                      placeholder="9-18 digits"
+                      value={withdrawBankAccountNumber}
+                      onChange={(event) => setWithdrawBankAccountNumber(event.target.value)}
+                    />
+                    <Input
+                      label="IFSC Code"
+                      placeholder="HDFC0001234"
+                      value={withdrawBankIfsc}
+                      onChange={(event) => setWithdrawBankIfsc(event.target.value.toUpperCase())}
+                    />
+                  </div>
+                )}
+
+                <div className="flex items-stretch sm:items-end gap-3">
+                  <Button
+                    onClick={handleRequestWithdrawal}
+                    loading={withdrawLoading}
+                    disabled={Boolean(withdrawalDisableReason)}
+                    title={withdrawalDisableReason ?? ''}
+                  >
+                    Request Withdrawal
+                  </Button>
+                </div>
+
+                <p className="text-xs text-slate-500">
+                  {formatCurrency(withdrawalLimits.remaining_today)} remaining today • {withdrawalLimits.remaining_attempts_today} withdrawal attempts left
+                </p>
+                {withdrawalDisableReason && (
+                  <p className="text-xs text-warning-400">{withdrawalDisableReason}</p>
+                )}
+              </>
             )}
           </CardBody>
         </Card>

@@ -14,6 +14,20 @@ class PlatformSetting(models.Model):
     tournaments_visible = models.BooleanField(default=True)
     gst_enabled = models.BooleanField(default=False)
     gst_percentage = models.DecimalField(max_digits=5, decimal_places=2, default=18)
+    # KYC / withdrawal settings
+    kyc_enabled = models.BooleanField(
+        default=False,
+        help_text=(
+            "When ON players must complete PAN+Aadhaar KYC before withdrawing. "
+            "When OFF players verify their phone number and request transfer to admin UPI."
+        ),
+    )
+    withdrawal_admin_upi = models.CharField(
+        max_length=100,
+        blank=True,
+        null=True,
+        help_text="Admin UPI ID shown to players when KYC mode is OFF (they transfer their request manually).",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
