@@ -2179,6 +2179,9 @@ class WalletTopupCreateOrderView(APIView):
             return Response({"detail": "amount must be greater than 0."}, status=status.HTTP_400_BAD_REQUEST)
         if amount > 100000:
             return Response({"detail": "amount exceeds max top-up limit (₹100000)."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Wallet balances and transaction amounts are stored in paise.
+        amount_paise = amount * 100
         pricing = calculate_payment_pricing(amount)
 
         service = get_cashfree_service()
@@ -2192,15 +2195,18 @@ class WalletTopupCreateOrderView(APIView):
             user=request.user,
             type=Transaction.Type.DEPOSIT,
             status=Transaction.Status.PENDING,
-            amount=amount,
+            amount=amount_paise,
             description="Wallet top-up initiated",
             metadata={
                 "payment_method": "cashfree",
                 "purpose": "wallet_topup",
                 "base_amount": pricing.base_amount,
+                "base_amount_paise": amount_paise,
                 "fee_percent": str(pricing.fee_percent),
                 "fee_amount": pricing.fee_amount,
+                "fee_amount_paise": pricing.fee_amount * 100,
                 "total_amount": pricing.total_amount,
+                "total_amount_paise": pricing.total_amount * 100,
                 "currency": "INR",
             },
         )
