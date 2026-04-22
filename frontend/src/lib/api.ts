@@ -10,7 +10,7 @@ import type {
 } from '../types/database';
 
 const configuredApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim();
-const API_BASE_URL = (configuredApiBase || '/api').replace(/\/$/, '');
+const API_BASE_URL = (configuredApiBase || (import.meta.env.DEV ? '/api' : '')).replace(/\/$/, '');
 
 const ACCESS_TOKEN_KEY = 'arena_access_token';
 const REFRESH_TOKEN_KEY = 'arena_refresh_token';
@@ -1039,6 +1039,13 @@ async function refreshAccessToken(): Promise<string | null> {
 }
 
 async function apiRequest<T>(path: string, init: RequestInit = {}, auth = true): Promise<T> {
+  if (!API_BASE_URL) {
+    throw new ApiError(
+      500,
+      'API base URL is not configured. Set VITE_API_BASE_URL to your backend URL (for example: https://api.yourdomain.com/api).'
+    );
+  }
+
   const headers = new Headers(init.headers);
   const isFormDataBody = typeof FormData !== 'undefined' && init.body instanceof FormData;
   if (!headers.has('Content-Type') && init.body && !isFormDataBody) {
