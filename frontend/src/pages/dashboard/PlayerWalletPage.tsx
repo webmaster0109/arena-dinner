@@ -69,6 +69,11 @@ function formatDateTime(value: string) {
   });
 }
 
+function formatRupeeAmount(amount: number) {
+  const value = Number.isFinite(amount) ? Math.max(0, Math.round(amount)) : 0;
+  return `₹${value.toLocaleString('en-IN')}`;
+}
+
 const DEFAULT_WITHDRAWAL_LIMITS = {
   min_per_request: 30000,
   max_per_request: 1000000,
@@ -351,17 +356,17 @@ export function PlayerWalletPage() {
               <p className="text-2xs uppercase tracking-[0.16em] text-cyan-300">Pricing Summary</p>
               <div className="flex items-center justify-between text-sm">
                 <span className="text-slate-400">Original Amount</span>
-                <span className="text-slate-200">{formatCurrency(topupBase)}</span>
+                <span className="text-slate-200">{formatRupeeAmount(topupBase)}</span>
               </div>
               {topupFee > 0 && (
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-slate-400">GST / Service Fee ({gstPercent}%)</span>
-                  <span className="text-slate-200">{formatCurrency(topupFee)}</span>
+                  <span className="text-slate-200">{formatRupeeAmount(topupFee)}</span>
                 </div>
               )}
               <div className="flex items-center justify-between text-sm border-t border-arena-border pt-2">
                 <span className="text-slate-300 font-semibold">{topupFee > 0 ? 'Grand Total Payable' : 'Total Payable'}</span>
-                <span className="text-gold-400 font-semibold">{formatCurrency(topupGrandTotal)}</span>
+                <span className="text-gold-400 font-semibold">{formatRupeeAmount(topupGrandTotal)}</span>
               </div>
             </div>
           </CardBody>
