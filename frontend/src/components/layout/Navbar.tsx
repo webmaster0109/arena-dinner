@@ -11,7 +11,6 @@ import {
   Menu,
   Settings,
   Skull,
-  Swords,
   Trophy,
   Wallet,
   X,
@@ -21,6 +20,7 @@ import { useSiteSettings } from '../../context/SiteSettingsContext';
 import { notificationsApi } from '../../lib/api';
 import type { Notification as AppNotification } from '../../types/database';
 import { Badge } from '../ui/Badge';
+import { BrandLockup } from './BrandLockup';
 
 function getNotificationIcon(type: AppNotification['type']) {
   switch (type) {
@@ -154,7 +154,7 @@ export function Navbar() {
 
   const isActive = (path: string) => location.pathname.startsWith(path);
   const websiteName = settings.website_name || 'ArenaDinner';
-  const websiteLogo = settings.website_logo;
+  const websiteLogo = settings.website_logo?.trim() ?? '';
   const avatarUrl = profile?.avatar_url?.trim() ?? '';
   const showAvatarImage = avatarUrl.length > 0 && !avatarLoadFailed;
 
@@ -163,19 +163,13 @@ export function Navbar() {
       <div className="max-w-[1320px] mx-auto px-4 sm:px-6">
         <div className="flex items-center justify-between h-16">
           <div className="flex items-center gap-8">
-            <Link to="/" className="flex items-center gap-2.5 flex-shrink-0">
-              {websiteLogo ? (
-                <img
-                  src={websiteLogo}
-                  alt={websiteName}
-                  className="w-14 h-14 object-contain"
-                />
-              ) : (
-                <div className="w-14 h-14 arena-chamfer bg-gradient-to-br from-gold-500 to-gold-300 border border-gold-300/45 flex items-center justify-center shadow-[0_10px_24px_-14px_rgba(176,219,44,0.9)]">
-                  <Swords size={24} className="text-arena-bg" />
-                </div>
-              )}
-              <span className="arena-brand-title">{websiteName}</span>
+            <Link to="/" className="flex items-center flex-shrink-0">
+              <BrandLockup
+                websiteName={websiteName}
+                websiteLogo={websiteLogo}
+                logoContainerClassName="h-[2.9rem] sm:h-[3.15rem] md:h-[3.35rem] w-[10.75rem] sm:w-[12.85rem] md:w-[15.25rem]"
+                textClassName="arena-brand-title"
+              />
             </Link>
 
             <div className="hidden md:flex items-center gap-1">

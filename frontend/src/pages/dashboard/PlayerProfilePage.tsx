@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Save, UserCircle2 } from 'lucide-react';
+import { Save, ShieldCheck, Smartphone, UserCircle2 } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
@@ -7,11 +8,18 @@ import { Button } from '../../components/ui/Button';
 import { ImageUploadField } from '../../components/ui/ImageUploadField';
 import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
-import { ApiError, authApi } from '../../lib/api';
+import { ApiError, authApi, dashboardsApi } from '../../lib/api';
+
+function normalizeIndianPhone(value: string) {
+  const digits = value.replace(/\D/g, '');
+  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
+  return digits;
+}
 
 export function PlayerProfilePage() {
   const { user, profile, refreshProfile } = useAuth();
   const { notify } = useNotification();
+  const [searchParams] = useSearchParams();
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [phoneNumber, setPhoneNumber] = useState('');
@@ -19,6 +27,16 @@ export function PlayerProfilePage() {
   const [bgmiUid, setBgmiUid] = useState('');
   const [ffUid, setFfUid] = useState('');
   const [saving, setSaving] = useState(false);
+  const [phoneVerificationLoading, setPhoneVerificationLoading] = useState(false);
+  const [phoneOtpSending, setPhoneOtpSending] = useState(false);
+  const [phoneOtpVerifying, setPhoneOtpVerifying] = useState(false);
+  const [phoneOtpCode, setPhoneOtpCode] = useState('');
+  const [phoneSessionId, setPhoneSessionId] = useState<string | null>(null);
+  const [isPhoneVerified, setIsPhoneVerified] = useState(false);
+
+  const nextAfterVerifyRaw = searchParams.get('next') || '';
+  const nextAfterVerify = nextAfterVerifyRaw.startsWith('/') ? nextAfterVerifyRaw : '';
+  const paymentPhoneMode = searchParams.get('payment_phone') || '';
 
   useEffect(() => {
     setUsername(profile?.username ?? '');
@@ -28,6 +46,29 @@ export function PlayerProfilePage() {
     setBgmiUid(profile?.bgmi_uid ?? '');
     setFfUid(profile?.ff_uid ?? '');
   }, [profile]);
+
+  useEffect(() => {
+    let active = true;
+    const loadPhoneStatus = async () => {
+      setPhoneVerificationLoading(true);
+      try {
+        const status = await dashboardsApi.phoneVerificationStatus();
+        if (!active) return;
+        setIsPhoneVerified(status.verified);
+        setPhoneSessionId(status.session?.id ?? null);
+      } catch {
+        if (!active) return;
+        setIsPhoneVerified(false);
+        setPhoneSessionId(null);
+      } finally {
+        if (active) setPhoneVerificationLoading(false);
+      }
+    };
+    loadPhoneStatus();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const hasChanges = useMemo(() => {
     return (
@@ -64,6 +105,58 @@ export function PlayerProfilePage() {
       notify('warning', 'Update failed', message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSendPhoneOtp = async () => {
+    const normalizedPhone = normalizeIndianPhone(phoneNumber.trim());
+    if (!/^\d{10}$/.test(normalizedPhone)) {
+      notify('warning', 'Invalid phone number', 'Enter a valid 10-digit Indian mobile number.');
+      return;
+    }
+
+    setPhoneOtpSending(true);
+    try {
+      const currentProfilePhone = normalizeIndianPhone((profile?.phone_number ?? '').trim());
+      if (normalizedPhone !== currentProfilePhone) {
+        await authApi.updateProfile({ phone_number: normalizedPhone || null });
+        await refreshProfile();
+      }
+
+      const response = await dashboardsApi.phoneOTPRequest(normalizedPhone);
+      setPhoneSessionId(response.session_id);
+      setPhoneOtpCode('');
+      setIsPhoneVerified(false);
+      notify('success', 'OTP sent', `A verification code was sent to +91-XXXXXX${normalizedPhone.slice(-4)}.`);
+    } catch (error) {
+      const message = error instanceof ApiError ? error.detail : 'Could not send OTP right now.';
+      notify('warning', 'OTP send failed', message);
+    } finally {
+      setPhoneOtpSending(false);
+    }
+  };
+
+  const handleVerifyPhoneOtp = async () => {
+    if (!phoneSessionId) {
+      notify('warning', 'OTP session missing', 'Request OTP first.');
+      return;
+    }
+    if (!/^\d{4,6}$/.test(phoneOtpCode.trim())) {
+      notify('warning', 'Invalid OTP', 'Enter a valid OTP.');
+      return;
+    }
+
+    setPhoneOtpVerifying(true);
+    try {
+      await dashboardsApi.phoneOTPVerify(phoneSessionId, phoneOtpCode.trim());
+      setIsPhoneVerified(true);
+      await refreshProfile();
+      notify('success', 'Phone verified', 'Phone number verified successfully. Payments are now enabled.');
+    } catch (error) {
+      const message = error instanceof ApiError ? error.detail : 'Phone verification failed.';
+      notify('warning', 'Verification failed', message);
+    } finally {
+      setPhoneOtpVerifying(false);
     }
   };
 
@@ -110,6 +203,60 @@ export function PlayerProfilePage() {
               placeholder="+91XXXXXXXXXX"
               hint="Used for support and account security alerts."
             />
+            <div className="rounded-xl border border-arena-border bg-arena-bg/60 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Smartphone size={16} className="text-cyan-400" />
+                  <p className="text-sm font-semibold text-white">Phone Verification for Payments</p>
+                </div>
+                <span
+                  className={`text-xs px-2 py-1 rounded border ${
+                    isPhoneVerified
+                      ? 'border-success-500/40 bg-success-500/10 text-success-300'
+                      : 'border-warning-500/40 bg-warning-500/10 text-warning-300'
+                  }`}
+                >
+                  {phoneVerificationLoading ? 'Checking...' : isPhoneVerified ? 'Verified' : 'Not Verified'}
+                </span>
+              </div>
+              {(paymentPhoneMode === 'required' || paymentPhoneMode === 'verify') && (
+                <p className="text-xs text-warning-300">
+                  Complete phone verification to continue with payment.
+                </p>
+              )}
+              <div className="flex flex-col md:flex-row gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={handleSendPhoneOtp}
+                  loading={phoneOtpSending}
+                  disabled={saving}
+                >
+                  Send OTP
+                </Button>
+                <Input
+                  label="OTP"
+                  value={phoneOtpCode}
+                  onChange={(event) => setPhoneOtpCode(event.target.value)}
+                  placeholder="Enter OTP"
+                />
+                <Button
+                  type="button"
+                  variant="primary"
+                  icon={<ShieldCheck size={14} />}
+                  onClick={handleVerifyPhoneOtp}
+                  loading={phoneOtpVerifying}
+                  disabled={!phoneSessionId}
+                >
+                  Verify
+                </Button>
+              </div>
+              {isPhoneVerified && nextAfterVerify && (
+                <div className="text-xs text-slate-300">
+                  Verification completed. <Link to={nextAfterVerify} className="text-cyan-300 hover:text-cyan-200">Continue to payment flow</Link>.
+                </div>
+              )}
+            </div>
             <ImageUploadField
               label="Avatar"
               value={avatarUrl}

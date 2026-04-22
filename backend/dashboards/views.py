@@ -66,6 +66,57 @@ UPI_REGEX = re.compile(r"^[A-Za-z0-9.\-_]{2,}@[A-Za-z]{2,}$")
 IFSC_REGEX = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
 
 
+def _normalize_indian_phone(value: str | None) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    return digits
+
+
+def _is_phone_otp_supported() -> bool:
+    return bool(settings.CASHFREE_PHONE_OTP_ENABLED and get_cashfree_phone_otp_service().is_configured)
+
+
+def _payment_phone_gate_payload(user: User) -> dict | None:
+    """
+    Returns an error payload when payment must be blocked because phone
+    is missing or not verified for the user's current profile number.
+    """
+    # Keep this rule focused on player-facing payment flows.
+    if user.role not in {User.Role.PLAYER, User.Role.CAPTAIN}:
+        return None
+
+    from kyc.models import PhoneVerification
+
+    phone = _normalize_indian_phone(user.phone_number)
+    if len(phone) != 10:
+        return {
+            "detail": "Add your phone number in profile and verify it before making a payment.",
+            "code": "phone_number_missing",
+            "phone_verification_required": True,
+            "has_phone_number": False,
+        }
+
+    verified_for_profile = PhoneVerification.objects.filter(
+        user=user,
+        status=PhoneVerification.Status.VERIFIED,
+        phone_number=phone,
+    ).exists()
+    if not verified_for_profile:
+        return {
+            "detail": "Phone verification is required before making a payment. Please verify your current profile phone number.",
+            "code": "phone_verification_required",
+            "phone_verification_required": True,
+            "has_phone_number": True,
+            "phone_number": f"+91-XXXXXX{phone[-4:]}",
+        }
+
+    return None
+
+
 def tournament_schedule_label(tournament: Tournament) -> str:
     if not tournament.start_date:
         return "To be announced"
@@ -531,6 +582,10 @@ class PlayerTournamentRegistrationView(APIView):
                 {"detail": "payment_method must be 'wallet' or 'cashfree' for paid tournaments."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        else:
+            payment_gate_error = _payment_phone_gate_payload(user)
+            if payment_gate_error:
+                return Response(payment_gate_error, status=status.HTTP_412_PRECONDITION_FAILED)
 
         try:
             with db_transaction.atomic():
@@ -811,6 +866,9 @@ class PlayerTournamentPaymentOrderView(APIView):
                 {"detail": "This tournament has free entry. No payment order is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        payment_gate_error = _payment_phone_gate_payload(user)
+        if payment_gate_error:
+            return Response(payment_gate_error, status=status.HTTP_412_PRECONDITION_FAILED)
 
         captain_team = _get_captain_team_for_registration(user)
         try:
@@ -854,7 +912,7 @@ class PlayerTournamentPaymentOrderView(APIView):
                 customer_id=str(user.id).replace('-', '')[:40],
                 customer_name=user.display_name or user.username or "Player",
                 customer_email=user.email or "no-reply@arenadinner.com",
-                customer_phone=user.phone_number or "9999999999",
+                customer_phone=_normalize_indian_phone(user.phone_number),
                 notify_url=notify_url,
                 return_url=return_url,
                 order_note=f"Entry fee for {tournament.title}"[:200],
@@ -2103,7 +2161,7 @@ class PlayerWalletView(APIView):
         withdrawal_snapshot = _withdrawal_usage_snapshot(user)
         setting = PlatformSetting.singleton()
         kyc_enabled = bool(setting.kyc_enabled)
-        phone_otp_supported = bool(get_cashfree_phone_otp_service().is_configured)
+        phone_otp_supported = _is_phone_otp_supported()
 
         from kyc.models import KYCProfile, PhoneVerification
 
@@ -2205,6 +2263,10 @@ class WalletTopupCreateOrderView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        payment_gate_error = _payment_phone_gate_payload(request.user)
+        if payment_gate_error:
+            return Response(payment_gate_error, status=status.HTTP_412_PRECONDITION_FAILED)
+
         amount_raw = request.data.get("amount")
         try:
             amount = int(amount_raw)
@@ -2250,13 +2312,16 @@ class WalletTopupCreateOrderView(APIView):
         notify_url, return_url = _cashfree_url_bundle("/wallet?payment=return")
 
         try:
+            customer_phone = _normalize_indian_phone(request.user.phone_number)
+            if not customer_phone and request.user.role not in {User.Role.PLAYER, User.Role.CAPTAIN}:
+                customer_phone = "9999999999"
             order = service.create_order(
                 amount_rupees=pricing.total_amount,
                 receipt=f"wallet_{str(tx.id).replace('-', '')[:28]}",
                 customer_id=str(request.user.id).replace('-', '')[:40],
                 customer_name=request.user.display_name or request.user.username or "Player",
                 customer_email=request.user.email or "no-reply@arenadinner.com",
-                customer_phone=request.user.phone_number or "9999999999",
+                customer_phone=customer_phone,
                 notify_url=notify_url,
                 return_url=return_url,
                 order_note="Wallet top-up",
@@ -2472,7 +2537,7 @@ class PlayerWithdrawalRequestView(APIView):
         snapshot = _withdrawal_usage_snapshot(request.user)
         setting = PlatformSetting.singleton()
         kyc_enabled = bool(setting.kyc_enabled)
-        phone_otp_supported = bool(get_cashfree_phone_otp_service().is_configured)
+        phone_otp_supported = _is_phone_otp_supported()
 
         from kyc.models import KYCProfile, PhoneVerification
         try:
@@ -2511,7 +2576,7 @@ class PlayerWithdrawalRequestView(APIView):
 
         setting = PlatformSetting.singleton()
         kyc_enabled = bool(setting.kyc_enabled)
-        phone_otp_supported = bool(get_cashfree_phone_otp_service().is_configured)
+        phone_otp_supported = _is_phone_otp_supported()
 
         if kyc_enabled:
             # Full KYC gate — PAN + Aadhaar must be VERIFIED

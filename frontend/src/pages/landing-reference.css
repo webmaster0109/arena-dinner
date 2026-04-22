@@ -1785,6 +1785,15 @@
   margin-bottom: 14px;
 }
 
+.ad-landing .foot-brand-lockup {
+  margin-bottom: 14px;
+}
+
+.ad-landing .foot-brand-logo {
+  width: clamp(170px, 22vw, 250px);
+  height: clamp(44px, 5.2vw, 64px);
+}
+
 .ad-landing .foot-desc {
   color: var(--ink-3);
   font-size: 13px;

@@ -3,6 +3,7 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-route
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { NotificationProvider } from './context/NotificationContext';
 import { SiteSettingsProvider, useSiteSettings } from './context/SiteSettingsContext';
+import { BrandLockup } from './components/layout/BrandLockup';
 
 const LandingPage = lazy(() => import('./pages/LandingPage').then((m) => ({ default: m.LandingPage })));
 const TournamentsPage = lazy(() => import('./pages/TournamentsPage').then((m) => ({ default: m.TournamentsPage })));
@@ -44,9 +45,17 @@ const NotFoundPage = lazy(() => import('./pages/NotFoundPage').then((m) => ({ de
 function LoadingScreen() {
   const { settings } = useSiteSettings();
   const websiteName = settings.website_name || 'ArenaDinner';
+  const websiteLogo = settings.website_logo;
   return (
     <div className="min-h-screen app-page-bg arena-app flex items-center justify-center">
       <div className="flex flex-col items-center gap-4">
+        <BrandLockup
+          websiteName={websiteName}
+          websiteLogo={websiteLogo}
+          className="justify-center"
+          logoContainerClassName="h-[2.35rem] w-[8.75rem] sm:w-[10.25rem]"
+          textClassName="font-display text-2xl font-bold text-white"
+        />
         <div className="w-12 h-12 rounded-xl bg-gold-500/20 border border-gold-500/30 flex items-center justify-center">
           <div className="w-6 h-6 rounded-full border-2 border-gold-500 border-t-transparent animate-spin" />
         </div>
@@ -59,11 +68,18 @@ function LoadingScreen() {
 function MaintenanceScreen() {
   const { settings } = useSiteSettings();
   const websiteName = settings.website_name || 'ArenaDinner';
+  const websiteLogo = settings.website_logo;
 
   return (
     <div className="min-h-screen app-page-bg arena-app flex items-center justify-center px-6">
       <div className="max-w-lg text-center arena-card p-10">
-        <h1 className="font-display text-4xl font-bold text-white">{websiteName}</h1>
+        <BrandLockup
+          websiteName={websiteName}
+          websiteLogo={websiteLogo}
+          className="justify-center"
+          logoContainerClassName="h-[3rem] sm:h-[3.25rem] w-[10.75rem] sm:w-[12.5rem]"
+          textClassName="font-display text-4xl font-bold text-white"
+        />
         <p className="text-gold-400 font-semibold mt-3">Maintenance Mode Enabled</p>
         <p className="text-slate-400 mt-4">
           We are currently performing scheduled updates. Please check back shortly.

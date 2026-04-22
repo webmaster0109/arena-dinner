@@ -4,6 +4,8 @@ import base64
 import hashlib
 import hmac
 import json
+import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Any
 from urllib import error, request
@@ -382,6 +384,19 @@ def get_cashfree_payout_service() -> CashfreePayoutService:
 class CashfreeVerificationError(Exception):
     """Raised when Cashfree Verification API interaction fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        raw: Any | None = None,
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.error_code = error_code
+        self.raw = raw
+
 
 @dataclass(slots=True)
 class PANVerifyResult:
@@ -420,12 +435,13 @@ class CashfreeVerificationService:
 
     PROD_BASE_URL = "https://api.cashfree.com/verification"
     SANDBOX_BASE_URL = "https://sandbox.cashfree.com/verification"
-    API_VERSION = "2023-08-01"
+    API_VERSION = "2024-12-01"
 
-    def __init__(self, *, app_id: str, secret_key: str, env: str = "SANDBOX"):
+    def __init__(self, *, app_id: str, secret_key: str, env: str = "SANDBOX", api_version: str | None = None):
         self.app_id = app_id.strip()
         self.secret_key = secret_key.strip()
         self.env = (env or "SANDBOX").upper()
+        self.api_version = (api_version or self.API_VERSION).strip() or self.API_VERSION
 
     @property
     def base_url(self) -> str:
@@ -437,7 +453,7 @@ class CashfreeVerificationService:
 
     def _headers(self) -> dict[str, str]:
         return {
-            "x-api-version": self.API_VERSION,
+            "x-api-version": self.api_version,
             "x-client-id": self.app_id,
             "x-client-secret": self.secret_key,
             "Content-Type": "application/json",
@@ -462,20 +478,30 @@ class CashfreeVerificationService:
         except error.HTTPError as exc:
             raw_error = exc.read().decode("utf-8", errors="ignore")
             detail = raw_error or f"Cashfree Verification failed with status {exc.code}."
+            parsed_data: dict[str, Any] | None = None
+            error_code: str | None = None
             try:
                 parsed = json.loads(raw_error)
                 if isinstance(parsed, dict):
+                    parsed_data = parsed
+                    error_code = str(parsed.get("code") or parsed.get("error_code") or "") or None
                     detail = str(
                         parsed.get("message")
+                        or parsed.get("error_msg")
                         or parsed.get("error_description")
                         or parsed.get("detail")
                         or detail
                     )
             except Exception:  # noqa: BLE001
                 pass
-            raise CashfreeVerificationError(detail) from exc
+            raise CashfreeVerificationError(
+                detail,
+                status_code=exc.code,
+                error_code=error_code,
+                raw=parsed_data or raw_error,
+            ) from exc
         except error.URLError as exc:
-            raise CashfreeVerificationError("Unable to reach Cashfree Verification API.") from exc
+            raise CashfreeVerificationError("Unable to reach Cashfree Verification API.", raw=str(exc)) from exc
 
     # ------------------------------------------------------------------
     # PAN Verification
@@ -577,9 +603,10 @@ class CashfreeVerificationService:
 
 def get_cashfree_verification_service() -> CashfreeVerificationService:
     return CashfreeVerificationService(
-        app_id=settings.CASHFREE_APP_ID,
-        secret_key=settings.CASHFREE_SECRET_KEY,
-        env=settings.CASHFREE_ENV,
+        app_id=settings.CASHFREE_VERIFICATION_CLIENT_ID,
+        secret_key=settings.CASHFREE_VERIFICATION_CLIENT_SECRET,
+        env=settings.CASHFREE_VERIFICATION_ENV,
+        api_version=settings.CASHFREE_VERIFICATION_API_VERSION,
     )
 
 
@@ -612,12 +639,13 @@ class CashfreePhoneOTPService:
 
     PROD_BASE_URL = "https://api.cashfree.com/verification"
     SANDBOX_BASE_URL = "https://sandbox.cashfree.com/verification"
-    API_VERSION = "2023-08-01"
+    API_VERSION = "2024-12-01"
 
-    def __init__(self, *, app_id: str, secret_key: str, env: str = "SANDBOX"):
+    def __init__(self, *, app_id: str, secret_key: str, env: str = "SANDBOX", api_version: str | None = None):
         self.app_id = app_id.strip()
         self.secret_key = secret_key.strip()
         self.env = (env or "SANDBOX").upper()
+        self.api_version = (api_version or self.API_VERSION).strip() or self.API_VERSION
 
     @property
     def base_url(self) -> str:
@@ -629,7 +657,7 @@ class CashfreePhoneOTPService:
 
     def _headers(self) -> dict[str, str]:
         return {
-            "x-api-version": self.API_VERSION,
+            "x-api-version": self.api_version,
             "x-client-id": self.app_id,
             "x-client-secret": self.secret_key,
             "Content-Type": "application/json",
@@ -653,21 +681,34 @@ class CashfreePhoneOTPService:
         except error.HTTPError as exc:
             raw_err = exc.read().decode("utf-8", errors="ignore")
             detail = raw_err or f"Cashfree phone OTP failed with status {exc.code}."
+            parsed_data: dict[str, Any] | None = None
+            error_code: str | None = None
             try:
                 parsed = json.loads(raw_err)
                 if isinstance(parsed, dict):
+                    parsed_data = parsed
+                    error_code = str(parsed.get("code") or parsed.get("error_code") or "") or None
                     detail = str(
-                        parsed.get("message") or parsed.get("error_description") or parsed.get("detail") or detail
+                        parsed.get("message")
+                        or parsed.get("error_msg")
+                        or parsed.get("error_description")
+                        or parsed.get("detail")
+                        or detail
                     )
             except Exception:  # noqa: BLE001
                 pass
-            raise CashfreeVerificationError(detail) from exc
+            raise CashfreeVerificationError(
+                detail,
+                status_code=exc.code,
+                error_code=error_code,
+                raw=parsed_data or raw_err,
+            ) from exc
         except error.URLError as exc:
-            raise CashfreeVerificationError("Unable to reach Cashfree OTP API.") from exc
+            raise CashfreeVerificationError("Unable to reach Cashfree OTP API.", raw=str(exc)) from exc
 
     def send_otp(self, *, phone_number: str) -> PhoneOTPSendResult:
         """
-        POST /phone/otp
+        POST /mobile360/otp/send
         Sends OTP to Indian mobile. phone_number must be 10-digit local or with +91.
         """
         import re
@@ -679,21 +720,74 @@ class CashfreePhoneOTPService:
         if not re.match(r"^\d{10}$", clean):
             raise CashfreeVerificationError("Phone number must be a valid 10-digit Indian mobile number.")
 
-        data = self._request("POST", "/phone/otp", {"phone": clean})
-        ref_id = str(data.get("ref_id") or data.get("verificationId") or data.get("request_id") or "")
+        verification_id = f"pv_{uuid.uuid4().hex[:24]}"
+        consent_timestamp = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        payload = {
+            "mobile_number": clean,
+            "verification_id": verification_id,
+            "name": "ArenaDinner User",
+            "user_consent": {
+                "timestamp": consent_timestamp,
+                "purpose": "User consent to verify mobile ownership for withdrawal security.",
+                "obtained": True,
+                "type": "EXPLICIT",
+            },
+            "notification_modes": ["SMS"],
+        }
+        try:
+            data = self._request("POST", "/mobile360/otp/send", payload)
+        except CashfreeVerificationError as exc:
+            # Backward compatibility for older Cashfree verification routes.
+            error_text = str(exc).lower()
+            if exc.status_code != 404 and "route not found" not in error_text and "404" not in error_text:
+                raise
+            data = self._request("POST", "/phone/otp", {"phone": clean})
+
+        ref_id = str(
+            data.get("verification_id")
+            or data.get("ref_id")
+            or data.get("verificationId")
+            or data.get("request_id")
+            or verification_id
+        )
+        if not ref_id:
+            raise CashfreeVerificationError("Cashfree OTP response did not include verification reference.")
         otp_status = str(data.get("status") or "OTP_SENT")
         return PhoneOTPSendResult(ref_id=ref_id, status=otp_status, raw=data)
 
     def verify_otp(self, *, ref_id: str, otp: str, phone_number: str) -> PhoneOTPVerifyResult:
         """
-        POST /phone/otp/verify
+        POST /mobile360/otp/verify
         Verifies OTP against the ref_id from send_otp.
         """
         otp_clean = otp.strip()
         if not otp_clean.isdigit() or len(otp_clean) not in {4, 6}:
             raise CashfreeVerificationError("OTP must be 4 or 6 digits.")
-        data = self._request("POST", "/phone/otp/verify", {"ref_id": ref_id, "otp": otp_clean})
-        is_valid = str(data.get("status") or "").upper() in {"SUCCESS", "VALID", "VERIFIED"}
+
+        import re
+        clean = re.sub(r"[\s\-\(\)]", "", phone_number)
+        if clean.startswith("+91"):
+            clean = clean[3:]
+        if clean.startswith("91") and len(clean) == 12:
+            clean = clean[2:]
+
+        payload = {
+            "verification_id": ref_id,
+            "otp": otp_clean,
+        }
+        try:
+            data = self._request("POST", "/mobile360/otp/verify", payload)
+        except CashfreeVerificationError as exc:
+            # Backward compatibility for older Cashfree verification routes.
+            error_text = str(exc).lower()
+            if exc.status_code != 404 and "route not found" not in error_text and "404" not in error_text:
+                raise
+            data = self._request("POST", "/phone/otp/verify", {"ref_id": ref_id, "otp": otp_clean})
+
+        status_raw = str(data.get("status") or "").upper()
+        is_valid = status_raw in {"SUCCESS", "VALID", "VERIFIED"} or bool(
+            data.get("is_valid") or data.get("verified") or data.get("otp_valid")
+        )
         return PhoneOTPVerifyResult(
             ref_id=ref_id,
             is_valid=is_valid,
@@ -704,7 +798,8 @@ class CashfreePhoneOTPService:
 
 def get_cashfree_phone_otp_service() -> CashfreePhoneOTPService:
     return CashfreePhoneOTPService(
-        app_id=settings.CASHFREE_APP_ID,
-        secret_key=settings.CASHFREE_SECRET_KEY,
-        env=settings.CASHFREE_ENV,
+        app_id=settings.CASHFREE_VERIFICATION_CLIENT_ID,
+        secret_key=settings.CASHFREE_VERIFICATION_CLIENT_SECRET,
+        env=settings.CASHFREE_VERIFICATION_ENV,
+        api_version=settings.CASHFREE_VERIFICATION_API_VERSION,
     )

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { BrandLockup } from '../components/layout/BrandLockup';
 import { PageShell } from '../components/layout/PageShell';
 import { useSiteSettings } from '../context/SiteSettingsContext';
 import { tournamentsApi } from '../lib/api';
@@ -220,6 +221,7 @@ export function LandingPage() {
   const { settings } = useSiteSettings();
   const [openTournaments, setOpenTournaments] = useState<Tournament[]>([]);
   const websiteName = settings.website_name || 'ArenaDinner';
+  const websiteLogo = settings.website_logo;
 
   useEffect(() => {
     let mounted = true;
@@ -264,15 +266,6 @@ export function LandingPage() {
     if (mapped.length >= 6) return mapped;
     return [...mapped, ...FALLBACK_TOURNAMENTS.slice(0, 6 - mapped.length)];
   }, [openTournaments]);
-
-  const footerParts = useMemo(() => {
-    const parts = websiteName.trim().split(/\s+/);
-    if (parts.length <= 1) return { first: websiteName, accent: '' };
-    return {
-      first: parts.slice(0, -1).join(' '),
-      accent: parts[parts.length - 1],
-    };
-  }, [websiteName]);
 
   return (
     <PageShell variant="public" showFooter={false}>
@@ -745,10 +738,13 @@ export function LandingPage() {
           <div className="wrap">
             <div className="foot-grid">
               <div>
-                <div className="foot-brand">
-                  {footerParts.first}
-                  {footerParts.accent ? <span style={{ color: 'var(--lime)' }}> {footerParts.accent}</span> : null}
-                </div>
+                <BrandLockup
+                  websiteName={websiteName}
+                  websiteLogo={websiteLogo}
+                  className="foot-brand-lockup"
+                  logoContainerClassName="foot-brand-logo"
+                  textClassName="foot-brand"
+                />
                 <p className="foot-desc">India's premier esports tournament platform. Verified lobbies, instant UPI payouts, zero gatekeeping.</p>
               </div>
 

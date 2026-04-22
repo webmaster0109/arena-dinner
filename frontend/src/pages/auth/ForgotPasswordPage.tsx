@@ -1,10 +1,11 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Mail, Swords } from 'lucide-react';
+import { Mail } from 'lucide-react';
 
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { PageShell } from '../../components/layout/PageShell';
+import { BrandLockup } from '../../components/layout/BrandLockup';
 import { useSiteSettings } from '../../context/SiteSettingsContext';
 import { authApi } from '../../lib/api';
 
@@ -37,16 +38,13 @@ export function ForgotPasswordPage() {
     <PageShell variant="public">
       <div className="min-h-[calc(100vh-64px)] app-page-bg arena-app flex items-center justify-center px-4 py-12">
         <div className="w-full max-w-md">
-        <div className="flex items-center gap-2.5 mb-8 justify-center">
-          {websiteLogo ? (
-            <img src={websiteLogo} alt={websiteName} className="w-9 h-9 rounded-lg object-cover border border-arena-border" />
-          ) : (
-            <div className="w-9 h-9 rounded-lg bg-gold-500 flex items-center justify-center">
-              <Swords size={18} className="text-arena-bg" />
-            </div>
-          )}
-          <span className="font-display text-2xl font-bold text-white">{websiteName}</span>
-        </div>
+          <BrandLockup
+            websiteName={websiteName}
+            websiteLogo={websiteLogo}
+            className="mb-8 justify-center"
+            logoContainerClassName="h-[2.45rem] w-[9.25rem] sm:w-[10.75rem]"
+            textClassName="font-display text-2xl font-bold text-white"
+          />
 
           <div className="arena-card p-8">
           <h1 className="font-display text-3xl font-bold text-white mb-1">Reset Password</h1>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 
+from django.conf import settings
 from django.db import transaction as db_transaction
 from django.utils import timezone
 from rest_framework import permissions, status
@@ -555,6 +556,18 @@ _PHONE_OTP_EXPIRY_MINUTES = 10
 _PHONE_OTP_MAX_ATTEMPTS = 5
 
 
+def _normalize_indian_phone(value: str | None) -> str:
+    import re
+
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    return digits
+
+
 class PhoneOTPRequestView(APIView):
     """
     POST { phone_number }
@@ -572,6 +585,14 @@ class PhoneOTPRequestView(APIView):
             return Response({"detail": "phone_number is required."}, status=status.HTTP_400_BAD_REQUEST)
 
         service = get_cashfree_phone_otp_service()
+        if not settings.CASHFREE_PHONE_OTP_ENABLED:
+            return Response(
+                {
+                    "detail": "Phone OTP verification is disabled by platform configuration.",
+                    "code": "phone_otp_disabled",
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         if not service.is_configured:
             return Response(
                 {"detail": "Phone verification service is not configured. Please contact support."},
@@ -587,18 +608,36 @@ class PhoneOTPRequestView(APIView):
         try:
             result = service.send_otp(phone_number=phone_raw)
         except CashfreeVerificationError as exc:
+            error_text = str(exc)
+            lowered = error_text.lower()
+            if exc.status_code == 404 or "route not found" in lowered or "404" in lowered:
+                logger.warning(
+                    "Cashfree Phone OTP unavailable (status=%s, code=%s, raw=%s)",
+                    getattr(exc, "status_code", None),
+                    getattr(exc, "error_code", None),
+                    getattr(exc, "raw", None),
+                )
+                return Response(
+                    {
+                        "detail": "Cashfree Phone OTP is not enabled for this account/environment. Disable phone OTP mode or enable Mobile Verification in Cashfree.",
+                        "code": "phone_otp_unavailable",
+                    },
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
+            logger.warning(
+                "Cashfree Phone OTP send failed (status=%s, code=%s, error=%s, raw=%s)",
+                getattr(exc, "status_code", None),
+                getattr(exc, "error_code", None),
+                error_text,
+                getattr(exc, "raw", None),
+            )
             return Response(
-                {"detail": f"Failed to send OTP: {exc}"},
+                {"detail": f"Failed to send OTP: {error_text}"},
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
         # Store session
-        import re
-        clean = re.sub(r"[\s\-\(\)]", "", phone_raw)
-        if clean.startswith("+91"):
-            clean = clean[3:]
-        elif clean.startswith("91") and len(clean) == 12:
-            clean = clean[2:]
+        clean = _normalize_indian_phone(phone_raw)
 
         pv = PhoneVerification.objects.create(
             user=request.user,
@@ -627,6 +666,15 @@ class PhoneOTPVerifyView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
 
     def post(self, request: Request) -> Response:
+        if not settings.CASHFREE_PHONE_OTP_ENABLED:
+            return Response(
+                {
+                    "detail": "Phone OTP verification is disabled by platform configuration.",
+                    "code": "phone_otp_disabled",
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
         session_id = str(request.data.get("session_id") or "").strip()
         otp = str(request.data.get("otp") or "").strip()
 
@@ -702,10 +750,9 @@ class PhoneOTPVerifyView(APIView):
         pv.verified_at = timezone.now()
         pv.save(update_fields=["status", "verified_at"])
 
-        # Update user phone_number if not already set
-        if not request.user.phone_number:
-            from accounts.models import User
-            User.objects.filter(id=request.user.id).update(phone_number=pv.phone_number)
+        # Persist verified phone as the current profile phone.
+        from accounts.models import User
+        User.objects.filter(id=request.user.id).update(phone_number=pv.phone_number)
 
         return Response(
             {
@@ -723,28 +770,44 @@ class PhoneVerificationStatusView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
 
     def get(self, request: Request) -> Response:
+        current_phone = _normalize_indian_phone(getattr(request.user, "phone_number", None))
+        verified_for_profile = False
+        matched_verified = None
+        if len(current_phone) == 10:
+            matched_verified = (
+                PhoneVerification.objects.filter(
+                    user=request.user,
+                    status=PhoneVerification.Status.VERIFIED,
+                    phone_number=current_phone,
+                )
+                .order_by("-verified_at", "-created_at")
+                .first()
+            )
+            verified_for_profile = matched_verified is not None
+
         pv = (
             PhoneVerification.objects.filter(user=request.user)
             .order_by("-created_at")
             .first()
         )
         if pv is None:
-            return Response({"verified": False, "session": None})
+            return Response({"verified": verified_for_profile, "session": None})
 
         # Auto-expire if past expires_at
         if pv.status == PhoneVerification.Status.PENDING and pv.is_expired:
             pv.status = PhoneVerification.Status.EXPIRED
             pv.save(update_fields=["status"])
 
+        session_row = matched_verified or pv
         return Response(
             {
-                "verified": pv.status == PhoneVerification.Status.VERIFIED,
+                "verified": verified_for_profile,
                 "session": {
-                    "id": str(pv.id),
-                    "status": pv.status,
-                    "phone_masked": f"+91-XXXXXX{pv.phone_number[-4:]}",
-                    "verified_at": pv.verified_at,
-                    "expires_at": pv.expires_at,
+                    "id": str(session_row.id),
+                    "status": session_row.status,
+                    "phone_masked": f"+91-XXXXXX{session_row.phone_number[-4:]}",
+                    "verified_at": session_row.verified_at,
+                    "expires_at": session_row.expires_at,
                 },
             }
         )

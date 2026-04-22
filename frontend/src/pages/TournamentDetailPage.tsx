@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useParams, Link } from 'react-router-dom';
+import { useParams, Link, useNavigate } from 'react-router-dom';
 import {
   Calendar, Users, Zap, Trophy, Clock, ChevronRight,
   Shield, ArrowLeft, ExternalLink
@@ -12,7 +12,7 @@ import { formatCurrency, formatDate, formatTimeLeft, getStatusConfig, getGameCon
 import { useAuth } from '../context/AuthContext';
 import { useNotification } from '../context/NotificationContext';
 import { useSiteSettings } from '../context/SiteSettingsContext';
-import { dashboardsApi, tournamentsApi, type LeaderboardEntryApi, type TournamentTeam } from '../lib/api';
+import { ApiError, dashboardsApi, tournamentsApi, type LeaderboardEntryApi, type TournamentTeam } from '../lib/api';
 import { openCashfreeCheckout } from '../lib/cashfree';
 import type { Tournament } from '../types/database';
 
@@ -46,6 +46,7 @@ async function verifyTournamentPaymentWithRetry(
 
 export function TournamentDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const navigate = useNavigate();
   const { user, profile, refreshProfile } = useAuth();
   const { settings: siteSettings } = useSiteSettings();
   const { notify } = useNotification();
@@ -67,6 +68,29 @@ export function TournamentDetailPage() {
 
     setRegistering(true);
     try {
+      if (tournament.entry_fee > 0) {
+        const profilePhone = (profile.phone_number ?? '').trim();
+        if (!profilePhone) {
+          notify(
+            'warning',
+            'Phone number required',
+            'Add and verify your phone number before making a payment.'
+          );
+          navigate(`/dashboard/profile?payment_phone=required&next=${encodeURIComponent(`/tournaments/${id}`)}`);
+          return;
+        }
+        const phoneStatus = await dashboardsApi.phoneVerificationStatus();
+        if (!phoneStatus.verified) {
+          notify(
+            'warning',
+            'Phone verification required',
+            'Verify your phone number from profile before making a payment.'
+          );
+          navigate(`/dashboard/profile?payment_phone=verify&next=${encodeURIComponent(`/tournaments/${id}`)}`);
+          return;
+        }
+      }
+
       let registerPayload:
         | {
             payment_method?: 'wallet' | 'cashfree' | 'free';
@@ -118,6 +142,11 @@ export function TournamentDetailPage() {
         : payload.detail;
       notify('success', 'Registration confirmed', detail);
     } catch (error) {
+      if (error instanceof ApiError && error.status === 412) {
+        notify('warning', 'Phone verification required', error.detail);
+        navigate(`/dashboard/profile?payment_phone=verify&next=${encodeURIComponent(`/tournaments/${id}`)}`);
+        return;
+      }
       notify('warning', 'Registration failed', error instanceof Error ? error.message : 'Unable to register team');
     } finally {
       setRegistering(false);

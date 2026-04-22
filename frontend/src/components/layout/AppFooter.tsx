@@ -1,32 +1,24 @@
 import { Link } from 'react-router-dom';
 import { useSiteSettings } from '../../context/SiteSettingsContext';
-
-function splitBrand(name: string) {
-  const value = name.trim();
-  if (!value) return { first: 'Arena', accent: 'Dinner' };
-  const parts = value.split(/\s+/);
-  if (parts.length === 1) return { first: parts[0], accent: '' };
-  return {
-    first: parts.slice(0, -1).join(' '),
-    accent: parts[parts.length - 1],
-  };
-}
+import { BrandLockup } from './BrandLockup';
 
 export function AppFooter() {
   const { settings } = useSiteSettings();
   const websiteName = settings.website_name || 'ArenaDinner';
+  const websiteLogo = settings.website_logo;
   const year = new Date().getFullYear();
-  const brand = splitBrand(websiteName);
 
   return (
     <footer className="border-t border-arena-border/70 bg-[#05070d]">
       <div className="max-w-[1320px] mx-auto px-6 py-12">
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-10">
           <div>
-            <p className="font-display text-[1.65rem] leading-[0.95] uppercase text-white">
-              {brand.first}
-              {brand.accent ? <span className="text-gold-400"> {brand.accent}</span> : null}
-            </p>
+            <BrandLockup
+              websiteName={websiteName}
+              websiteLogo={websiteLogo}
+              logoContainerClassName="h-[2.9rem] sm:h-[3.1rem] w-[10.5rem] sm:w-[12.4rem] md:w-[14rem]"
+              textClassName="font-display text-[1.65rem] leading-[0.95] uppercase text-white"
+            />
             <p className="text-[13px] text-slate-400 mt-4 max-w-xs leading-[1.6]">
               India&apos;s premier esports tournament platform. Verified lobbies, instant UPI payouts, zero gatekeeping.
             </p>

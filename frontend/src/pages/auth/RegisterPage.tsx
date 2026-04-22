@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Swords, Mail, Lock, User, Gamepad2, Gift, ShieldCheck } from 'lucide-react';
+import { Mail, Lock, User, Gamepad2, Gift, ShieldCheck } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Input, Select } from '../../components/ui/Input';
 import { PageShell } from '../../components/layout/PageShell';
+import { BrandLockup } from '../../components/layout/BrandLockup';
 import { useNotification } from '../../context/NotificationContext';
 import { useAuth } from '../../context/AuthContext';
 import { useSiteSettings } from '../../context/SiteSettingsContext';
@@ -155,16 +156,13 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
     <PageShell variant="public">
       <div className="min-h-[calc(100vh-64px)] app-page-bg arena-app flex items-center justify-center px-4 py-12">
         <div className="w-full max-w-md">
-        <div className="flex items-center gap-2.5 mb-8 justify-center">
-          {websiteLogo ? (
-            <img src={websiteLogo} alt={websiteName} className="w-9 h-9 rounded-lg object-cover border border-arena-border" />
-          ) : (
-            <div className="w-9 h-9 rounded-lg bg-gold-500 flex items-center justify-center">
-              <Swords size={18} className="text-arena-bg" />
-            </div>
-          )}
-          <span className="font-display text-2xl font-bold text-white">{websiteName}</span>
-        </div>
+          <BrandLockup
+            websiteName={websiteName}
+            websiteLogo={websiteLogo}
+            className="mb-8 justify-center"
+            logoContainerClassName="h-[2.45rem] w-[9.25rem] sm:w-[10.75rem]"
+            textClassName="font-display text-2xl font-bold text-white"
+          />
 
           <div className="arena-card p-8">
           <h1 className="font-display text-3xl font-bold text-white mb-1">{title}</h1>

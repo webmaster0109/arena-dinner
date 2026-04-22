@@ -1,9 +1,10 @@
 import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Swords, Eye, EyeOff, Mail, Lock } from 'lucide-react';
+import { Eye, EyeOff, Mail, Lock } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { PageShell } from '../../components/layout/PageShell';
+import { BrandLockup } from '../../components/layout/BrandLockup';
 import { useNotification } from '../../context/NotificationContext';
 import { useAuth } from '../../context/AuthContext';
 import { useSiteSettings } from '../../context/SiteSettingsContext';
@@ -109,16 +110,13 @@ export function LoginPage({ intendedRole }: LoginPageProps) {
           />
           <div className="absolute inset-0 bg-gradient-to-r from-[#050a16]/95 via-[#071326]/86 to-[#09162f]/68" />
           <div className="relative z-10 flex flex-col justify-center px-16 max-w-xl">
-            <div className="flex items-center gap-3 mb-8">
-              {websiteLogo ? (
-                <img src={websiteLogo} alt={websiteName} className="w-12 h-12 rounded-xl object-cover border border-arena-border" />
-              ) : (
-                <div className="w-12 h-12 rounded-xl bg-gold-500 flex items-center justify-center">
-                  <Swords size={24} className="text-arena-bg" />
-                </div>
-              )}
-              <span className="font-display text-3xl font-bold text-white">{websiteName}</span>
-            </div>
+            <BrandLockup
+              websiteName={websiteName}
+              websiteLogo={websiteLogo}
+              className="mb-8"
+              logoContainerClassName="h-[3rem] w-[11rem] sm:w-[13rem] md:w-[14.5rem]"
+              textClassName="font-display text-3xl font-bold text-white"
+            />
             <h2 className="font-display text-4xl font-bold text-white mb-4 leading-tight">
               Your Gateway to<br />
               <span className="text-gold-400">Esports Glory</span>
@@ -131,16 +129,13 @@ export function LoginPage({ intendedRole }: LoginPageProps) {
 
         <div className="flex-1 flex items-center justify-center px-6 py-12">
           <div className="w-full max-w-sm arena-card p-6 sm:p-8">
-            <div className="lg:hidden flex items-center gap-2.5 mb-8 justify-center">
-              {websiteLogo ? (
-                <img src={websiteLogo} alt={websiteName} className="w-9 h-9 rounded-lg object-cover border border-arena-border" />
-              ) : (
-                <div className="w-9 h-9 rounded-lg bg-gold-500 flex items-center justify-center">
-                  <Swords size={18} className="text-arena-bg" />
-                </div>
-              )}
-              <span className="font-display text-2xl font-bold text-white">{websiteName}</span>
-            </div>
+            <BrandLockup
+              websiteName={websiteName}
+              websiteLogo={websiteLogo}
+              className="lg:hidden mb-8 justify-center"
+              logoContainerClassName="h-[2.45rem] w-[9.25rem] sm:w-[10.75rem]"
+              textClassName="font-display text-2xl font-bold text-white"
+            />
 
             <h1 className="font-display text-3xl font-bold text-white mb-1">{content.title}</h1>
             <p className="text-slate-400 text-sm mb-8">{content.subtitle}</p>
