@@ -131,14 +131,14 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 CORS_ALLOWED_ORIGINS = [
     origin.strip()
-    for origin in os.getenv("DJANGO_CORS_ALLOWED_ORIGINS", "https://localhost:5173,https://127.0.0.1:5173").split(",")
+    for origin in os.getenv("DJANGO_CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
     if origin.strip()
 ]
 CORS_ALLOW_HEADERS = [*default_headers, "x-device-id"]
 
 CSRF_TRUSTED_ORIGINS = [
     origin.strip()
-    for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "https://localhost:5173,https://127.0.0.1:5173").split(",")
+    for origin in os.getenv("DJANGO_CSRF_TRUSTED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
     if origin.strip()
 ]
 
@@ -160,8 +160,8 @@ SIMPLE_JWT = {
     "SIGNING_KEY": JWT_SIGNING_KEY,
 }
 
-APP_BASE_URL = os.getenv("APP_BASE_URL", "https://localhost:5173").rstrip("/")
-BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "https://localhost:8000").rstrip("/")
+APP_BASE_URL = os.getenv("APP_BASE_URL", "http://localhost:5173").rstrip("/")
+BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "http://localhost:8000").rstrip("/")
 
 # EMAIL_BACKEND = "anymail.backends.resend.EmailBackend"
 # ANYMAIL = {
