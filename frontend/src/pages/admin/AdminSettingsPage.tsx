@@ -5,6 +5,7 @@ import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { ImageUploadField } from '../../components/ui/ImageUploadField';
+import { Skeleton } from '../../components/ui/Skeleton';
 import { dashboardsApi } from '../../lib/api';
 import { useNotification } from '../../context/NotificationContext';
 import { useSiteSettings } from '../../context/SiteSettingsContext';
@@ -104,7 +105,21 @@ export function AdminSettingsPage() {
           </CardHeader>
           <CardBody className="space-y-4">
             {loading ? (
-              <p className="text-sm text-slate-500">Loading settings...</p>
+              <div className="space-y-4" aria-busy="true">
+                <Skeleton height={44} className="w-full" />
+                <Skeleton height={96} width={320} className="max-w-full" />
+                <Skeleton height={80} width={80} />
+                <Skeleton height={44} className="w-full" />
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {Array.from({ length: 3 }).map((_, i) => (
+                    <Skeleton key={i} height={46} className="w-full" />
+                  ))}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Skeleton height={46} className="w-full" />
+                  <Skeleton height={44} className="w-full" />
+                </div>
+              </div>
             ) : (
               <>
                 <Input

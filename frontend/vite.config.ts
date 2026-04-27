@@ -1,7 +1,23 @@
+import path from 'node:path';
 // import { defineConfig, loadEnv } from 'vite';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 // import fs from 'node:fs';
+
+const pageModulePattern = /\.(?:t|j)sx?$/;
+
+function normalizeModuleId(id: string) {
+  return id.split(path.sep).join('/');
+}
+
+function toChunkName(value: string) {
+  return value
+    .replace(/\.(?:t|j)sx?$/, '')
+    .replace(/(^|\/)index$/, '$1index')
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase();
+}
 
 // https://vitejs.dev/config/
 export default defineConfig({
@@ -10,6 +26,40 @@ export default defineConfig({
     plugins: [react()],
     optimizeDeps: {
       exclude: ['lucide-react'],
+    },
+    build: {
+      rollupOptions: {
+        output: {
+          chunkFileNames: 'assets/[name]-[hash].js',
+          entryFileNames: 'assets/[name]-[hash].js',
+          manualChunks(id) {
+            const normalizedId = normalizeModuleId(id);
+
+            if (normalizedId.includes('/node_modules/')) {
+              if (normalizedId.includes('/react/') || normalizedId.includes('/react-dom/') || normalizedId.includes('/react-router-dom/')) {
+                return 'vendor-react';
+              }
+              if (normalizedId.includes('/framer-motion/')) return 'vendor-motion';
+              if (normalizedId.includes('/gsap/')) return 'vendor-gsap';
+              if (normalizedId.includes('/lucide-react/')) return 'vendor-icons';
+              if (normalizedId.includes('/@tanstack/react-query/')) return 'vendor-query';
+              return 'vendor';
+            }
+
+            if (normalizedId.includes('/src/components/')) return 'app-components';
+            if (normalizedId.includes('/src/context/')) return 'app-context';
+            if (normalizedId.includes('/src/lib/')) return 'app-lib';
+            if (normalizedId.includes('/src/types/')) return 'app-types';
+
+            const pagesMarker = '/src/pages/';
+            const pagesIndex = normalizedId.lastIndexOf(pagesMarker);
+            if (pagesIndex !== -1 && pageModulePattern.test(normalizedId)) {
+              const routePath = normalizedId.slice(pagesIndex + pagesMarker.length);
+              return `route-${toChunkName(routePath)}`;
+            }
+          },
+        },
+      },
     },
     // server: {
     //   host: 'localhost',

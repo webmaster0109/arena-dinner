@@ -23,6 +23,7 @@ class PublicNewsListView(APIView):
     def get(self, request):
         limit_raw = request.query_params.get("limit", "20")
         search = str(request.query_params.get("q", "")).strip()
+        category = str(request.query_params.get("category", "")).strip()
 
         try:
             limit = max(1, min(int(limit_raw), 100))
@@ -30,11 +31,14 @@ class PublicNewsListView(APIView):
             limit = 20
 
         queryset = NewsPost.objects.filter(is_published=True)
+        if category and category != "all":
+            queryset = queryset.filter(category=category)
         if search:
             queryset = queryset.filter(
                 Q(title__icontains=search)
                 | Q(excerpt__icontains=search)
                 | Q(content__icontains=search)
+                | Q(source_name__icontains=search)
             )
 
         posts = queryset[:limit]
@@ -56,12 +60,16 @@ class AdminNewsListCreateView(APIView):
 
     def get(self, request):
         search = str(request.query_params.get("q", "")).strip()
+        category = str(request.query_params.get("category", "")).strip()
         queryset = NewsPost.objects.all()
+        if category and category != "all":
+            queryset = queryset.filter(category=category)
         if search:
             queryset = queryset.filter(
                 Q(title__icontains=search)
                 | Q(excerpt__icontains=search)
                 | Q(content__icontains=search)
+                | Q(source_name__icontains=search)
             )
         return Response({"results": NewsPostSerializer(queryset[:300], many=True).data})
 

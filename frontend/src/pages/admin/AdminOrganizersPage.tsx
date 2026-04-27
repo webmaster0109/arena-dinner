@@ -5,6 +5,7 @@ import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
 import { ImageUploadField } from '../../components/ui/ImageUploadField';
+import { SkeletonTableRows } from '../../components/ui/Skeleton';
 import { dashboardsApi, type AdminOrganizerOption, type AdminTenantRecord } from '../../lib/api';
 import { formatCurrency } from '../../lib/utils';
 import { useNotification } from '../../context/NotificationContext';
@@ -201,12 +202,19 @@ export function AdminOrganizersPage() {
           </CardHeader>
           <CardBody className="p-0">
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading organizer tenants...</div>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <tbody>
+                    <SkeletonTableRows rows={5} cols={5} />
+                  </tbody>
+                </table>
+              </div>
             ) : tenants.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No organizer tenants found.</div>
             ) : (
-              <table className="w-full">
-                <thead>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <thead>
                   <tr className="border-b border-arena-border">
                     <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Tenant</th>
                     <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Owner</th>
@@ -215,7 +223,7 @@ export function AdminOrganizersPage() {
                     <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Verified</th>
                   </tr>
                 </thead>
-                <tbody>
+                  <tbody>
                   {tenants.map((tenant) => (
                     <tr key={tenant.id} className="border-b border-arena-border/50 last:border-0 hover:bg-arena-hover transition-colors">
                       <td className="px-5 py-3">
@@ -247,8 +255,9 @@ export function AdminOrganizersPage() {
                       </td>
                     </tr>
                   ))}
-                </tbody>
-              </table>
+                  </tbody>
+                </table>
+              </div>
             )}
           </CardBody>
         </Card>

@@ -8,6 +8,7 @@ import { Button } from '../../components/ui/Button';
 import { TournamentCard } from '../../components/tournament/TournamentCard';
 import { dashboardsApi, type PlayerTournamentsData } from '../../lib/api';
 import { formatTimeLeft } from '../../lib/utils';
+import { SkeletonTournamentCard } from '../../components/ui/Skeleton';
 
 function ApprovalBadge({ status }: { status: 'pending' | 'approved' | 'rejected' }) {
   if (status === 'approved') return <Badge variant="success" size="sm">Approved</Badge>;
@@ -68,7 +69,10 @@ export function PlayerTournamentsPage() {
           </CardHeader>
           <CardBody className="space-y-3">
             {loading ? (
-              <p className="text-sm text-slate-500">Loading tournaments...</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <SkeletonTournamentCard />
+                <SkeletonTournamentCard />
+              </div>
             ) : registered.length === 0 ? (
               <div className="space-y-3">
                 <p className="text-sm text-slate-500">You have not registered in any tournament yet.</p>
@@ -111,7 +115,10 @@ export function PlayerTournamentsPage() {
           </CardHeader>
           <CardBody className="space-y-3">
             {loading ? (
-              <p className="text-sm text-slate-500">Loading recommendations...</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <SkeletonTournamentCard />
+                <SkeletonTournamentCard />
+              </div>
             ) : discover.length === 0 ? (
               <p className="text-sm text-slate-500">No open tournaments available right now.</p>
             ) : (

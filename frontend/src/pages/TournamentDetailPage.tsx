@@ -2,12 +2,13 @@ import { useEffect, useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import {
   Calendar, Users, Zap, Trophy, Clock, ChevronRight,
-  Shield, ArrowLeft, ExternalLink
+  Shield, ArrowLeft, ExternalLink, Crown, Medal, Award, Star
 } from 'lucide-react';
 import { PageShell } from '../components/layout/PageShell';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Card, CardHeader, CardBody } from '../components/ui/Card';
+import { Skeleton, SkeletonText, SkeletonTableRows } from '../components/ui/Skeleton';
 import { formatCurrency, formatDate, formatTimeLeft, getStatusConfig, getGameConfig, getTeamSizeLabel } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
 import { useNotification } from '../context/NotificationContext';
@@ -18,6 +19,48 @@ import type { Tournament } from '../types/database';
 
 type Tab = 'overview' | 'teams' | 'leaderboard';
 const fallbackBanner = 'https://images.pexels.com/photos/7915509/pexels-photo-7915509.jpeg';
+
+function getTeamCode(teamName: string) {
+  const words = teamName.replace(/[^a-zA-Z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+  const code = words.length >= 2 ? `${words[0][0]}${words[1][0]}` : teamName.slice(0, 2);
+  return code.toUpperCase();
+}
+
+function getBadgeTone(index: number) {
+  if (index === 0) return '';
+  if (index === 1) return ' silver';
+  if (index === 2) return ' bronze';
+  return ' dark';
+}
+
+function PrizeRankMark({ rank }: { rank: number }) {
+  const iconClass = 'h-4 w-4 shrink-0';
+  if (rank === 1) {
+    return (
+      <span className="inline-flex items-center gap-2 rank-gold text-base">
+        <Crown className={iconClass} strokeWidth={2.5} />
+        <span>#{rank}</span>
+      </span>
+    );
+  }
+  if (rank === 2) {
+    return (
+      <span className="inline-flex items-center gap-2 rank-silver">
+        <Medal className={iconClass} strokeWidth={2.5} />
+        <span>#{rank}</span>
+      </span>
+    );
+  }
+  if (rank === 3) {
+    return (
+      <span className="inline-flex items-center gap-2 rank-bronze">
+        <Award className={iconClass} strokeWidth={2.5} />
+        <span>#{rank}</span>
+      </span>
+    );
+  }
+  return <span className="text-slate-400">#{rank}</span>;
+}
 
 async function verifyTournamentPaymentWithRetry(
   tournamentId: string,
@@ -65,6 +108,13 @@ export function TournamentDetailPage() {
     const feePercent = siteSettings.gst_enabled ? Number(siteSettings.gst_percentage || 0) : 0;
     const feeAmount = Math.round(baseAmount * (feePercent / 100));
     const totalPayable = baseAmount + feeAmount;
+
+    // Optimistic: flip the registered flag immediately for free/wallet paths
+    const isFreeOrWallet = tournament.entry_fee <= 0 || (profile.wallet_balance ?? 0) >= totalPayable;
+    if (isFreeOrWallet) {
+      setIsRegistered(true);
+      setRegistrationChecked(true);
+    }
 
     setRegistering(true);
     try {
@@ -142,6 +192,9 @@ export function TournamentDetailPage() {
         : payload.detail;
       notify('success', 'Registration confirmed', detail);
     } catch (error) {
+      // Roll back optimistic registration flag
+      setIsRegistered(false);
+      setRegistrationChecked(true);
       if (error instanceof ApiError && error.status === 412) {
         notify('warning', 'Phone verification required', error.detail);
         navigate(`/dashboard/profile?payment_phone=verify&next=${encodeURIComponent(`/tournaments/${id}`)}`);
@@ -209,8 +262,38 @@ export function TournamentDetailPage() {
   if (loading) {
     return (
       <PageShell variant="public">
-        <div className="max-w-7xl mx-auto px-6 py-16 text-center">
-          <p className="text-slate-400">Loading tournament...</p>
+        <div className="max-w-7xl mx-auto px-6 py-10 space-y-6">
+          <div className="h-64 rounded-lg skeleton-shimmer" />
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            <div className="lg:col-span-2 space-y-4">
+              <Skeleton height={36} width="60%" />
+              <SkeletonText lines={3} />
+              <div className="flex gap-3 mt-4">
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="arena-card p-4 flex-1 space-y-2">
+                    <Skeleton height={11} width="50%" />
+                    <Skeleton height={22} width="70%" />
+                  </div>
+                ))}
+              </div>
+            </div>
+            <div className="space-y-4">
+              <div className="arena-card p-5 space-y-3">
+                <Skeleton height={18} width="60%" />
+                <Skeleton height={40} width="80%" />
+                <Skeleton height={14} width="90%" />
+                <Skeleton height={44} className="w-full" rounded="lg" />
+              </div>
+            </div>
+          </div>
+          <div className="arena-card overflow-hidden">
+            <div className="px-5 py-4 border-b border-arena-border">
+              <Skeleton height={14} width={120} />
+            </div>
+            <div className="arena-table-wrap"><table className="w-full">
+              <tbody><SkeletonTableRows rows={6} cols={4} /></tbody>
+            </table></div>
+          </div>
         </div>
       </PageShell>
     );
@@ -328,36 +411,44 @@ export function TournamentDetailPage() {
                     <h2 className="font-display text-lg font-bold text-white">Prize Distribution</h2>
                   </CardHeader>
                   <CardBody className="p-0">
-                    <table className="w-full">
-                      <thead>
-                        <tr className="border-b border-arena-border">
-                          <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Rank</th>
-                          <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Prize</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {prizeRows.map(({ rank, amount }, i) => (
-                          <tr key={rank} className="border-b border-arena-border/50 last:border-0">
-                            <td className="px-5 py-3 text-sm">
-                              <span className={i === 0 ? 'rank-gold text-base' : i === 1 ? 'rank-silver' : i === 2 ? 'rank-bronze' : 'text-slate-400'}>
-                                #{rank}
-                              </span>
-                            </td>
-                            <td className="px-5 py-3 text-right">
-                              <span className="font-bold text-white">{formatCurrency(amount)}</span>
-                            </td>
+                    <div className="arena-table-wrap">
+                      <table className="w-full">
+                        <thead>
+                          <tr className="border-b border-arena-border">
+                            <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Rank</th>
+                            <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Prize</th>
                           </tr>
-                        ))}
-                        {tournament.mvp_prize > 0 && (
-                          <tr className="border-t border-arena-border/50 bg-cyan-500/5">
-                            <td className="px-5 py-3 text-sm text-cyan-400 font-semibold">MVP Prize</td>
-                            <td className="px-5 py-3 text-right font-bold text-cyan-400">
-                              {formatCurrency(tournament.mvp_prize)}
-                            </td>
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {prizeRows.map(({ rank, amount }) => (
+                            <tr key={rank} className="border-b border-arena-border/50 last:border-0">
+                              <td className="px-5 py-3 text-sm">
+                                <PrizeRankMark rank={rank} />
+                              </td>
+                              <td className="px-5 py-3 text-right">
+                                <span className="font-bold text-white">{formatCurrency(amount)}</span>
+                              </td>
+                            </tr>
+                          ))}
+                          {tournament.mvp_prize > 0 && (
+                            <tr className="border-t border-arena-border/50 bg-cyan-500/5">
+                              <td className="px-5 py-3 text-sm text-cyan-400 font-semibold">
+                                <span className="inline-flex items-center gap-2">
+                                  <Star size={16} className="text-cyan-300" fill="currentColor" />
+                                  MVP Prize
+                                </span>
+                              </td>
+                              <td className="px-5 py-3 text-right font-bold text-cyan-400">
+                                <span className="inline-flex items-center justify-end gap-2">
+                                  <Zap size={15} className="text-cyan-300" />
+                                  {formatCurrency(tournament.mvp_prize)}
+                                </span>
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
                   </CardBody>
                 </Card>
 
@@ -427,7 +518,7 @@ export function TournamentDetailPage() {
                       </div>
                     </CardHeader>
                     <CardBody className="p-0">
-                      <table className="w-full">
+                      <div className="arena-table-wrap"><table className="w-full">
                         <thead>
                           <tr className="border-b border-arena-border">
                             <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">#</th>
@@ -450,7 +541,13 @@ export function TournamentDetailPage() {
                                 </span>
                               </td>
                               <td className="px-5 py-3">
-                                <span className={`text-sm font-semibold ${i < 3 ? 'text-white' : 'text-slate-300'}`}>{row.team_name}</span>
+                                <span className="arena-team-cell">
+                                  <span className={`arena-team-badge${getBadgeTone(i)}`}>{getTeamCode(row.team_name)}</span>
+                                  <span>
+                                    <span className="arena-team-main">{row.team_name}</span>
+                                    <span className="arena-team-sub">Ranked squad</span>
+                                  </span>
+                                </span>
                               </td>
                               <td className="px-5 py-3 text-right text-sm text-slate-400">{row.kills}</td>
                               <td className="px-5 py-3 text-right">
@@ -459,7 +556,7 @@ export function TournamentDetailPage() {
                             </tr>
                           ))}
                         </tbody>
-                      </table>
+                      </table></div>
                     </CardBody>
                   </Card>
                 )}

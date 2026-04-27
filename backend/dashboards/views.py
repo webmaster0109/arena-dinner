@@ -3,7 +3,7 @@ import re
 from datetime import timedelta
 from urllib.parse import urlparse, urlunparse
 from django.db import IntegrityError, transaction as db_transaction
-from django.db.models import Exists, OuterRef, Q, Sum
+from django.db.models import Count, Exists, ExpressionWrapper, F, FloatField, OuterRef, Q, Sum
 from django.conf import settings
 from django.utils import timezone
 from django.utils.text import slugify
@@ -458,14 +458,26 @@ class PlayerDashboardView(APIView):
             or 0
         )
 
-        active_tournaments_qs = Tournament.objects.filter(
-            status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]
-        )[:6]
+        active_tournaments_qs = (
+            Tournament.objects.filter(
+                status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]
+            )
+            .select_related("organizer", "tenant")
+            .order_by("-created_at")[:6]
+        )
         active_tournaments = TournamentSerializer(active_tournaments_qs, many=True).data
 
-        upcoming_obj = Tournament.objects.filter(status=Tournament.Status.ONGOING).first()
+        upcoming_obj = (
+            Tournament.objects.filter(status=Tournament.Status.ONGOING)
+            .select_related("organizer")
+            .first()
+        )
         if upcoming_obj is None:
-            upcoming_obj = Tournament.objects.filter(status=Tournament.Status.OPEN).first()
+            upcoming_obj = (
+                Tournament.objects.filter(status=Tournament.Status.OPEN)
+                .select_related("organizer")
+                .first()
+            )
 
         upcoming_tournament = (
             TournamentSerializer(upcoming_obj).data if upcoming_obj is not None else None
@@ -3292,17 +3304,26 @@ class OrganizerDashboardView(APIView):
         if active_tenant is not None:
             tournaments_qs = tournaments_qs.filter(tenant=active_tenant)
 
-        entries_collected = 0
-        prizes_distributed = 0
-
-        for tournament in tournaments_qs:
-            entries_collected += tournament.filled_slots * tournament.entry_fee
-            if tournament.status == Tournament.Status.COMPLETED:
-                prizes_distributed += tournament.prize_pool
-
-        active_count = tournaments_qs.filter(
-            status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]
-        ).count()
+        # Single aggregation query — replaces Python loop over all tournaments
+        agg = tournaments_qs.aggregate(
+            entries_collected=Sum(
+                ExpressionWrapper(
+                    F("filled_slots") * F("entry_fee"),
+                    output_field=FloatField(),
+                )
+            ),
+            prizes_distributed=Sum(
+                "prize_pool",
+                filter=Q(status=Tournament.Status.COMPLETED),
+            ),
+            active_count=Count(
+                "id",
+                filter=Q(status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]),
+            ),
+        )
+        entries_collected = int(agg["entries_collected"] or 0)
+        prizes_distributed = int(agg["prizes_distributed"] or 0)
+        active_count = agg["active_count"] or 0
 
         recent_regs = Registration.objects.filter(tournament__organizer=user)
         if active_tenant is not None:
@@ -3514,22 +3535,29 @@ class AdminDashboardView(APIView):
             or 0
         )
 
-        tenants = []
-        for tenant in Tenant.objects.all()[:10]:
-            revenue = 0
-            for tournament in tenant.tournaments.all():
-                revenue += tournament.entry_fee * tournament.filled_slots
-
-            tenants.append(
-                {
-                    "id": str(tenant.id),
-                    "name": tenant.name,
-                    "slug": tenant.slug,
-                    "tournaments": tenant.tournaments.count(),
-                    "revenue": revenue,
-                    "verified": tenant.is_verified,
-                }
-            )
+        # Single annotated query — replaces N+1 per-tenant revenue loop
+        tenant_rows = (
+            Tenant.objects.annotate(
+                tournament_count=Count("tournaments", distinct=True),
+                revenue=Sum(
+                    ExpressionWrapper(
+                        F("tournaments__entry_fee") * F("tournaments__filled_slots"),
+                        output_field=FloatField(),
+                    )
+                ),
+            )[:10]
+        )
+        tenants = [
+            {
+                "id": str(t.id),
+                "name": t.name,
+                "slug": t.slug,
+                "tournaments": t.tournament_count,
+                "revenue": int(t.revenue or 0),
+                "verified": t.is_verified,
+            }
+            for t in tenant_rows
+        ]
 
         return Response(
             {
@@ -3540,7 +3568,7 @@ class AdminDashboardView(APIView):
                     "platform_revenue": platform_revenue,
                 },
                 "tournaments": TournamentSerializer(
-                    Tournament.objects.select_related("organizer")[:20], many=True
+                    Tournament.objects.select_related("organizer", "tenant")[:20], many=True
                 ).data,
                 "tenants": tenants,
                 "pending_actions": [],

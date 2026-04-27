@@ -4,6 +4,27 @@
 @tailwind components;
 @tailwind utilities;
 
+@keyframes fadeInUp {
+  from { opacity: 0; transform: translateY(14px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes skeleton-shimmer {
+  0%   { background-position: -200% 0; }
+  100% { background-position:  200% 0; }
+}
+
+.skeleton-shimmer {
+  background: linear-gradient(
+    90deg,
+    #1E1E25 25%,
+    #252530 50%,
+    #1E1E25 75%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.5s ease-in-out infinite;
+}
+
 @layer base {
   :root {
     --tenant-primary: #F59E0B;
@@ -228,41 +249,190 @@
     letter-spacing: -0.02em;
   }
 
+  /* Scrollable table wrapper — used for any table that may overflow on small screens */
+  .arena-table-wrap {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+    scrollbar-color: rgb(var(--arena-border)) transparent;
+  }
+
+  .arena-table-wrap::-webkit-scrollbar {
+    height: 4px;
+  }
+
+  .arena-table-wrap::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .arena-table-wrap::-webkit-scrollbar-thumb {
+    background-color: rgb(var(--arena-border));
+    border-radius: 2px;
+  }
+
   .arena-app table {
     width: 100%;
-    border-collapse: collapse;
-    background: linear-gradient(180deg, rgba(15, 21, 33, 0.9), rgba(12, 18, 29, 0.88));
-    border: 1px solid rgb(var(--arena-border) / 0.85);
-    border-radius: 14px;
+    min-width: 560px;
+    border-collapse: separate;
+    border-spacing: 0;
+    background:
+      linear-gradient(180deg, rgba(255, 255, 255, 0.018), rgba(255, 255, 255, 0.006)),
+      #0b0b0f;
+    border: 1px solid rgb(var(--arena-border) / 0.82);
+    border-radius: 0;
     overflow: hidden;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.035),
+      0 22px 60px -42px rgba(0, 0, 0, 0.95);
+    font-variant-numeric: tabular-nums;
   }
 
   .arena-app table thead th {
-    background: linear-gradient(180deg, rgba(20, 28, 44, 0.95), rgba(17, 24, 38, 0.95));
-    color: rgb(var(--arena-text-muted));
-    font-size: 0.66rem;
-    font-weight: 700;
-    letter-spacing: 0.11em;
-    text-transform: uppercase;
-    border-bottom: 1px solid rgb(var(--arena-border) / 0.9);
+    background: #0a0a0d !important;
+    color: rgb(var(--arena-text-muted) / 0.92) !important;
+    font-family: 'JetBrains Mono', monospace !important;
+    font-size: 0.62rem !important;
+    font-weight: 500 !important;
+    letter-spacing: 0.18em !important;
+    text-transform: uppercase !important;
+    border-bottom: 1px solid rgb(var(--arena-border) / 0.72) !important;
+    padding: 1.05rem 1.4rem !important;
+    white-space: nowrap;
   }
 
   .arena-app table tbody tr {
-    border-bottom: 1px solid rgb(var(--arena-border) / 0.55);
-    transition: background-color 150ms ease;
+    background: rgba(12, 12, 16, 0.82) !important;
+    transition: background-color 180ms ease, box-shadow 180ms ease;
   }
 
-  .arena-app table tbody tr:last-child {
-    border-bottom: none;
+  .arena-app table tbody tr:nth-child(4n) {
+    background: rgba(19, 21, 17, 0.82) !important;
   }
 
   .arena-app table tbody tr:hover {
-    background: rgba(255, 255, 255, 0.03);
+    background: rgba(212, 255, 58, 0.035) !important;
+    box-shadow: inset 3px 0 0 rgb(212 255 58 / 0.88);
   }
 
   .arena-app table td {
-    color: rgb(var(--arena-text-body));
+    color: rgb(var(--arena-text-body) / 0.96);
     font-size: 0.9rem;
+    border-bottom: 1px solid rgb(var(--arena-border) / 0.58) !important;
+    padding: 1.15rem 1.4rem !important;
+    vertical-align: middle;
+  }
+
+  .arena-app table tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  .arena-app table tbody td:first-child {
+    color: rgb(var(--arena-text-muted));
+    font-family: 'JetBrains Mono', monospace;
+    font-weight: 800;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+  }
+
+  .arena-app table tbody td:last-child {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .arena-app table tbody td:nth-child(2) {
+    color: rgb(var(--arena-text-strong));
+    font-weight: 700;
+  }
+
+  .arena-app table tbody td:nth-child(2) .text-slate-400,
+  .arena-app table tbody td:nth-child(2) .text-slate-500,
+  .arena-app table tbody td:nth-child(2) p {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.66rem;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: rgb(var(--arena-text-muted) / 0.78);
+  }
+
+  .arena-app table tbody td img,
+  .arena-app table tbody td [class*='avatar'],
+  .arena-app table tbody td [class*='logo'] {
+    clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+  }
+
+  .arena-team-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.85rem;
+    min-width: 0;
+  }
+
+  .arena-team-badge {
+    width: 2.35rem;
+    height: 2.35rem;
+    flex: 0 0 auto;
+    display: inline-grid;
+    place-items: center;
+    color: #06070b;
+    font-family: 'Anton', 'Archivo', sans-serif;
+    font-size: 0.82rem;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    background:
+      linear-gradient(135deg, rgb(212 255 58), rgb(214 146 32));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32);
+    clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+  }
+
+  .arena-team-badge.silver {
+    color: #07080c;
+    background: linear-gradient(135deg, #f1f5f9, #7b8190);
+  }
+
+  .arena-team-badge.bronze {
+    color: #fffaf0;
+    background: linear-gradient(135deg, #f59e0b, #7c3f12);
+  }
+
+  .arena-team-badge.dark {
+    color: rgb(var(--arena-text-strong));
+    background: linear-gradient(135deg, #3a3b46, #20212b);
+  }
+
+  .arena-team-main {
+    display: block;
+    color: rgb(var(--arena-text-strong));
+    font-weight: 800;
+    line-height: 1.15;
+  }
+
+  .arena-team-sub {
+    display: block;
+    margin-top: 0.2rem;
+    color: rgb(var(--arena-text-muted) / 0.78);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.62rem;
+    letter-spacing: 0.13em;
+    text-transform: uppercase;
+  }
+
+  .arena-app table .text-gold-400,
+  .arena-app table .text-gold-500 {
+    color: rgb(212 255 58) !important;
+  }
+
+  .arena-app table .text-success-400,
+  .arena-app table .text-success-500 {
+    color: rgb(74 222 128) !important;
+  }
+
+  .arena-app table .text-warning-400,
+  .arena-app table .text-warning-500 {
+    color: rgb(250 204 21) !important;
+  }
+
+  .arena-app table .text-danger-400,
+  .arena-app table .text-danger-500 {
+    color: rgb(248 113 113) !important;
   }
 
   .arena-app button,
@@ -282,14 +452,26 @@
 
   .rank-gold {
     @apply text-gold-400 font-bold;
+    font-family: 'Anton', 'Archivo', sans-serif;
+    font-size: 1.42rem !important;
+    line-height: 1;
+    letter-spacing: 0.02em;
   }
 
   .rank-silver {
     @apply text-slate-300 font-bold;
+    font-family: 'Anton', 'Archivo', sans-serif;
+    font-size: 1.32rem !important;
+    line-height: 1;
+    letter-spacing: 0.02em;
   }
 
   .rank-bronze {
-    @apply text-amber-600 font-bold;
+    @apply text-amber-500 font-bold;
+    font-family: 'Anton', 'Archivo', sans-serif;
+    font-size: 1.32rem !important;
+    line-height: 1;
+    letter-spacing: 0.02em;
   }
 
   .tab-active {
@@ -366,5 +548,24 @@
 
   .arena-app table tbody tr {
     transition: none !important;
+  }
+}
+
+@media (max-width: 640px) {
+  .arena-app table thead th {
+    padding: 0.85rem 1rem !important;
+    font-size: 0.56rem !important;
+    letter-spacing: 0.14em !important;
+  }
+
+  .arena-app table td {
+    padding: 0.95rem 1rem !important;
+    font-size: 0.82rem !important;
+  }
+
+  .arena-app table tbody td:nth-child(2) .text-slate-400,
+  .arena-app table tbody td:nth-child(2) .text-slate-500,
+  .arena-app table tbody td:nth-child(2) p {
+    font-size: 0.58rem;
   }
 }

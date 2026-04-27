@@ -5,6 +5,7 @@ import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
 import { Input, Select } from '../../components/ui/Input';
+import { SkeletonTableRows } from '../../components/ui/Skeleton';
 import { dashboardsApi } from '../../lib/api';
 import type { Tournament } from '../../types/database';
 import { formatCurrency, getGameConfig, getStatusConfig } from '../../lib/utils';
@@ -85,11 +86,17 @@ export function AdminTournamentsPage() {
           </CardHeader>
           <CardBody className="p-0">
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading tournaments...</div>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <tbody>
+                    <SkeletonTableRows rows={6} cols={6} />
+                  </tbody>
+                </table>
+              </div>
             ) : tournaments.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No tournaments found.</div>
             ) : (
-              <table className="w-full">
+              <div className="arena-table-wrap"><table className="w-full">
                 <thead>
                   <tr className="border-b border-arena-border">
                     <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Tournament</th>
@@ -147,7 +154,7 @@ export function AdminTournamentsPage() {
                     );
                   })}
                 </tbody>
-              </table>
+              </table></div>
             )}
           </CardBody>
         </Card>

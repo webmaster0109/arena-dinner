@@ -13,6 +13,14 @@ from urllib import error, request
 from django.conf import settings
 
 
+def _httpx():
+    try:
+        import httpx
+    except ImportError as exc:  # pragma: no cover - dependency is installed in production requirements.
+        raise RuntimeError("httpx is required for async payment clients.") from exc
+    return httpx
+
+
 class CashfreeServiceError(Exception):
     """Raised when Cashfree API interaction fails."""
 
@@ -97,6 +105,33 @@ class CashfreeService:
         except error.URLError as exc:
             raise CashfreeServiceError("Unable to reach Cashfree API.") from exc
 
+    async def _async_request(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        if not self.is_configured:
+            raise CashfreeServiceError("Cashfree credentials are not configured.")
+
+        httpx = _httpx()
+        try:
+            async with httpx.AsyncClient(timeout=25) as client:
+                response = await client.request(
+                    method,
+                    f"{self.base_url}{path}",
+                    json=payload,
+                    headers=self._headers(),
+                )
+                response.raise_for_status()
+                return response.json() if response.content else {}
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text or f"Cashfree API failed with status {exc.response.status_code}."
+            try:
+                parsed = exc.response.json()
+                if isinstance(parsed, dict):
+                    detail = str(parsed.get("message") or parsed.get("error_description") or detail)
+            except Exception:  # noqa: BLE001
+                pass
+            raise CashfreeServiceError(detail) from exc
+        except httpx.RequestError as exc:
+            raise CashfreeServiceError("Unable to reach Cashfree API.") from exc
+
     def create_order(
         self,
         *,
@@ -152,15 +187,83 @@ class CashfreeService:
             order_status=str(data.get("order_status") or "ACTIVE"),
         )
 
+    async def async_create_order(
+        self,
+        *,
+        amount_rupees: int,
+        receipt: str,
+        customer_id: str,
+        customer_name: str,
+        customer_email: str,
+        customer_phone: str,
+        notes: dict[str, Any] | None = None,
+        currency: str | None = None,
+        return_url: str | None = None,
+        notify_url: str | None = None,
+        order_note: str | None = None,
+    ) -> CashfreeOrder:
+        if amount_rupees <= 0:
+            raise CashfreeServiceError("Amount must be greater than 0.")
+
+        payload: dict[str, Any] = {
+            "order_id": receipt[:45],
+            "order_amount": float(amount_rupees),
+            "order_currency": currency or self.default_currency,
+            "customer_details": {
+                "customer_id": (customer_id or f"cust_{receipt}")[:50],
+                "customer_name": (customer_name or "Player")[:100],
+                "customer_email": customer_email or "no-reply@arenadinner.com",
+                "customer_phone": (customer_phone or "9999999999")[:15],
+            },
+        }
+        order_meta: dict[str, Any] = {}
+        if return_url:
+            order_meta["return_url"] = return_url
+        if notify_url:
+            order_meta["notify_url"] = notify_url
+        if order_meta:
+            payload["order_meta"] = order_meta
+        if order_note:
+            payload["order_note"] = order_note[:200]
+        if notes:
+            payload["order_tags"] = {str(k)[:50]: str(v)[:100] for k, v in notes.items()}
+
+        data = await self._async_request("POST", "/orders", payload=payload)
+        order_id = str(data.get("order_id") or "")
+        session_id = str(data.get("payment_session_id") or "")
+        if not order_id or not session_id:
+            raise CashfreeServiceError("Cashfree did not return a valid order/session id.")
+        return CashfreeOrder(
+            order_id=order_id,
+            cf_order_id=str(data.get("cf_order_id") or ""),
+            payment_session_id=session_id,
+            order_amount=float(data.get("order_amount") or payload["order_amount"]),
+            order_currency=str(data.get("order_currency") or payload["order_currency"]),
+            order_status=str(data.get("order_status") or "ACTIVE"),
+        )
+
     def fetch_order(self, order_id: str) -> dict[str, Any]:
         if not order_id:
             raise CashfreeServiceError("order_id is required.")
         return self._request("GET", f"/orders/{order_id}")
 
+    async def async_fetch_order(self, order_id: str) -> dict[str, Any]:
+        if not order_id:
+            raise CashfreeServiceError("order_id is required.")
+        return await self._async_request("GET", f"/orders/{order_id}")
+
     def fetch_payments(self, order_id: str) -> list[dict[str, Any]]:
         if not order_id:
             raise CashfreeServiceError("order_id is required.")
         data = self._request("GET", f"/orders/{order_id}/payments")
+        if isinstance(data, list):
+            return data
+        return []
+
+    async def async_fetch_payments(self, order_id: str) -> list[dict[str, Any]]:
+        if not order_id:
+            raise CashfreeServiceError("order_id is required.")
+        data = await self._async_request("GET", f"/orders/{order_id}/payments")
         if isinstance(data, list):
             return data
         return []

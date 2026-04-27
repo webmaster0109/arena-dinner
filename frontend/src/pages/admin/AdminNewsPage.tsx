@@ -5,6 +5,7 @@ import { Button } from '../../components/ui/Button';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Input, Textarea } from '../../components/ui/Input';
 import { ImageUploadField } from '../../components/ui/ImageUploadField';
+import { Skeleton, SkeletonText } from '../../components/ui/Skeleton';
 import { useNotification } from '../../context/NotificationContext';
 import { newsApi, type NewsPost } from '../../lib/api';
 
@@ -13,15 +14,30 @@ interface FormState {
   excerpt: string;
   content: string;
   cover_image_url: string;
+  category: NewsPost['category'];
+  source_name: string;
+  source_url: string;
+  read_time_minutes: string;
   is_published: boolean;
   published_at: string;
 }
+
+const CATEGORY_OPTIONS: Array<{ value: NewsPost['category']; label: string }> = [
+  { value: 'bgmi', label: 'BGMI' },
+  { value: 'free_fire', label: 'Free Fire' },
+  { value: 'cod_mobile', label: 'COD Mobile' },
+  { value: 'general', label: 'General' },
+];
 
 const EMPTY_FORM: FormState = {
   title: '',
   excerpt: '',
   content: '',
   cover_image_url: '',
+  category: 'bgmi',
+  source_name: '',
+  source_url: '',
+  read_time_minutes: '3',
   is_published: true,
   published_at: '',
 };
@@ -75,6 +91,10 @@ export function AdminNewsPage() {
       excerpt: post.excerpt,
       content: post.content,
       cover_image_url: post.cover_image_url ?? '',
+      category: post.category,
+      source_name: post.source_name ?? '',
+      source_url: post.source_url ?? '',
+      read_time_minutes: String(post.read_time_minutes || 3),
       is_published: post.is_published,
       published_at: toLocalDatetime(post.published_at),
     });
@@ -93,6 +113,10 @@ export function AdminNewsPage() {
         excerpt: form.excerpt.trim(),
         content: form.content.trim(),
         cover_image_url: form.cover_image_url.trim() || null,
+        category: form.category,
+        source_name: form.source_name.trim() || null,
+        source_url: form.source_url.trim() || null,
+        read_time_minutes: Math.max(1, Number.parseInt(form.read_time_minutes || '3', 10) || 3),
         is_published: form.is_published,
         published_at: form.published_at || null,
       };
@@ -171,6 +195,40 @@ export function AdminNewsPage() {
                 onChange={(event) => updateField('content', event.target.value)}
                 placeholder="Write full article content here..."
               />
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <label className="space-y-1.5">
+                  <span className="text-xs font-semibold text-slate-400">Category</span>
+                  <select
+                    value={form.category}
+                    onChange={(event) => updateField('category', event.target.value as NewsPost['category'])}
+                    className="w-full h-11 rounded-xl border border-arena-border bg-arena-surface px-3 text-sm text-white outline-none focus:border-gold-500"
+                  >
+                    {CATEGORY_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <Input
+                  label="Source Name"
+                  value={form.source_name}
+                  onChange={(event) => updateField('source_name', event.target.value)}
+                  placeholder="Sportsdunia"
+                />
+                <Input
+                  label="Read Time"
+                  type="number"
+                  min="1"
+                  value={form.read_time_minutes}
+                  onChange={(event) => updateField('read_time_minutes', event.target.value)}
+                  placeholder="3"
+                />
+              </div>
+              <Input
+                label="Source URL"
+                value={form.source_url}
+                onChange={(event) => updateField('source_url', event.target.value)}
+                placeholder="https://example.com/story"
+              />
               <ImageUploadField
                 label="Cover Image"
                 value={form.cover_image_url}
@@ -211,7 +269,28 @@ export function AdminNewsPage() {
             </CardHeader>
             <CardBody className="p-0">
               {loading ? (
-                <div className="px-5 py-8 text-sm text-slate-500">Loading posts...</div>
+                <div className="max-h-[46rem] overflow-y-auto divide-y divide-arena-border/70" aria-busy="true">
+                  {Array.from({ length: 5 }).map((_, i) => (
+                    <div key={i} className="px-4 py-4 space-y-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex-1 space-y-2">
+                          <Skeleton height={16} width="78%" />
+                          <Skeleton height={10} width="50%" />
+                          <Skeleton height={10} width="42%" />
+                        </div>
+                        <Skeleton height={22} width={70} rounded="full" />
+                      </div>
+                      <SkeletonText lines={2} />
+                      <div className="flex items-center justify-between gap-3">
+                        <Skeleton height={12} width={140} />
+                        <div className="flex items-center gap-2">
+                          <Skeleton height={28} width={54} />
+                          <Skeleton height={28} width={64} />
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               ) : posts.length === 0 ? (
                 <div className="px-5 py-8 text-sm text-slate-500">No posts yet.</div>
               ) : (
@@ -222,6 +301,10 @@ export function AdminNewsPage() {
                         <div>
                           <p className="text-sm font-semibold text-white">{post.title}</p>
                           <p className="text-2xs text-slate-500 mt-1">@{post.slug}</p>
+                          <p className="text-2xs text-cyan-300 mt-1">
+                            {CATEGORY_OPTIONS.find((option) => option.value === post.category)?.label ?? 'General'}
+                            {post.source_name ? ` - ${post.source_name}` : ''}
+                          </p>
                         </div>
                         <span className={`text-2xs px-2 py-1 rounded-full ${post.is_published ? 'bg-success-500/15 text-success-400' : 'bg-slate-700 text-slate-300'}`}>
                           {post.is_published ? 'Published' : 'Draft'}

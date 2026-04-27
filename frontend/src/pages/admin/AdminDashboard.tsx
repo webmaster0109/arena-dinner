@@ -13,6 +13,7 @@ import { Input, Select, Textarea } from '../../components/ui/Input';
 import { ImageUploadField } from '../../components/ui/ImageUploadField';
 import { useNotification } from '../../context/NotificationContext';
 import { formatCurrency, getStatusConfig, getGameConfig } from '../../lib/utils';
+import { SkeletonStatCard, SkeletonTableRows } from '../../components/ui/Skeleton';
 import {
   dashboardsApi,
   type AdminDashboardData,
@@ -195,26 +196,32 @@ export function AdminDashboard() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {[
-            { label: 'Total Users', value: stats.total_users.toLocaleString(), icon: <Users size={20} />, color: 'text-cyan-400', bg: 'bg-cyan-500/10' },
-            { label: 'Active Tournaments', value: stats.active_tournaments.toString(), icon: <Trophy size={20} />, color: 'text-gold-400', bg: 'bg-gold-500/10' },
-            { label: 'Verified Organizers', value: stats.verified_organizers.toString(), icon: <Building2 size={20} />, color: 'text-success-400', bg: 'bg-success-500/10' },
-            { label: 'Platform Revenue', value: formatCurrency(stats.platform_revenue), icon: <DollarSign size={20} />, color: 'text-gold-400', bg: 'bg-gold-500/10' },
-          ].map((stat) => (
-            <Card key={stat.label}>
-              <CardBody className="flex items-start gap-4">
-                <div className={`w-12 h-12 rounded-xl ${stat.bg} flex items-center justify-center ${stat.color} flex-shrink-0`}>
-                  {stat.icon}
-                </div>
-                <div>
-                  <p className="text-2xl font-bold font-display text-white">{stat.value}</p>
-                  <p className="text-2xs text-slate-500 uppercase tracking-wider">{stat.label}</p>
-                </div>
-              </CardBody>
-            </Card>
-          ))}
-        </div>
+        {loading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {Array.from({ length: 4 }).map((_, i) => <SkeletonStatCard key={i} />)}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {[
+              { label: 'Total Users', value: stats.total_users.toLocaleString(), icon: <Users size={20} />, color: 'text-cyan-400', bg: 'bg-cyan-500/10' },
+              { label: 'Active Tournaments', value: stats.active_tournaments.toString(), icon: <Trophy size={20} />, color: 'text-gold-400', bg: 'bg-gold-500/10' },
+              { label: 'Verified Organizers', value: stats.verified_organizers.toString(), icon: <Building2 size={20} />, color: 'text-success-400', bg: 'bg-success-500/10' },
+              { label: 'Platform Revenue', value: formatCurrency(stats.platform_revenue), icon: <DollarSign size={20} />, color: 'text-gold-400', bg: 'bg-gold-500/10' },
+            ].map((stat) => (
+              <Card key={stat.label}>
+                <CardBody className="flex items-start gap-4">
+                  <div className={`w-12 h-12 rounded-xl ${stat.bg} flex items-center justify-center ${stat.color} flex-shrink-0`}>
+                    {stat.icon}
+                  </div>
+                  <div>
+                    <p className="text-2xl font-bold font-display text-white">{stat.value}</p>
+                    <p className="text-2xs text-slate-500 uppercase tracking-wider">{stat.label}</p>
+                  </div>
+                </CardBody>
+              </Card>
+            ))}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 space-y-6">
@@ -228,71 +235,73 @@ export function AdminDashboard() {
               bodyClassName="p-0"
             >
                 {loading ? (
-                  <div className="px-5 py-8 text-slate-500 text-sm">Loading tournaments...</div>
+                  <div className="arena-table-wrap"><table className="w-full"><tbody><SkeletonTableRows rows={5} cols={5} /></tbody></table></div>
                 ) : tournaments.length === 0 ? (
                   <div className="px-5 py-8 text-slate-500 text-sm">No tournaments available.</div>
                 ) : (
-                  <table className="w-full">
-                    <thead>
-                      <tr className="border-b border-arena-border">
-                        <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Tournament</th>
-                        <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Status</th>
-                        <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Teams</th>
-                        <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Prize</th>
-                        <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3"></th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {tournaments.map((tournament) => {
-                        const statusConfig = getStatusConfig(tournament.status);
-                        const gameConfig = getGameConfig(tournament.game);
-                        return (
-                          <tr key={tournament.id} className="border-b border-arena-border/50 last:border-0 hover:bg-arena-hover transition-colors">
-                            <td className="px-5 py-3">
-                              <div className="flex items-center gap-3">
-                                <img
-                                  src={tournament.banner_url || fallbackBanner}
-                                  alt={tournament.title}
-                                  width={32}
-                                  height={32}
-                                  className="w-8 h-8 rounded-lg object-cover"
-                                  loading="lazy"
-                                  decoding="async"
-                                  onError={(event) => {
-                                    event.currentTarget.src = fallbackBanner;
-                                  }}
-                                />
-                                <div>
-                                  <p className="text-sm font-semibold text-white truncate max-w-[160px]">{tournament.title}</p>
-                                  <Badge variant={gameConfig.variant} size="sm">{gameConfig.label}</Badge>
+                  <div className="arena-table-wrap">
+                    <table className="w-full">
+                      <thead>
+                        <tr className="border-b border-arena-border">
+                          <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Tournament</th>
+                          <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Status</th>
+                          <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Teams</th>
+                          <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Prize</th>
+                          <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3"></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {tournaments.map((tournament) => {
+                          const statusConfig = getStatusConfig(tournament.status);
+                          const gameConfig = getGameConfig(tournament.game);
+                          return (
+                            <tr key={tournament.id} className="border-b border-arena-border/50 last:border-0 hover:bg-arena-hover transition-colors">
+                              <td className="px-5 py-3">
+                                <div className="flex items-center gap-3">
+                                  <img
+                                    src={tournament.banner_url || fallbackBanner}
+                                    alt={tournament.title}
+                                    width={32}
+                                    height={32}
+                                    className="w-8 h-8 rounded-lg object-cover"
+                                    loading="lazy"
+                                    decoding="async"
+                                    onError={(event) => {
+                                      event.currentTarget.src = fallbackBanner;
+                                    }}
+                                  />
+                                  <div>
+                                    <p className="text-sm font-semibold text-white truncate max-w-[160px]">{tournament.title}</p>
+                                    <Badge variant={gameConfig.variant} size="sm">{gameConfig.label}</Badge>
+                                  </div>
                                 </div>
-                              </div>
-                            </td>
-                            <td className="px-5 py-3">
-                              <Badge variant={statusConfig.variant} dot={statusConfig.dot} size="sm">
-                                {statusConfig.label}
-                              </Badge>
-                            </td>
-                            <td className="px-5 py-3 text-right text-sm text-slate-400">
-                              {tournament.filled_slots}/{tournament.total_slots}
-                            </td>
-                            <td className="px-5 py-3 text-right text-sm font-bold text-gold-400">
-                              {formatCurrency(tournament.prize_pool)}
-                            </td>
-                            <td className="px-5 py-3 text-right">
-                              <Link
-                                to={`/tournaments/${tournament.id}`}
-                                aria-label={`View ${tournament.title}`}
-                                className="p-1.5 rounded-lg hover:bg-arena-border text-slate-500 hover:text-white transition-colors inline-flex"
-                              >
-                                <Eye size={14} />
-                              </Link>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                              </td>
+                              <td className="px-5 py-3">
+                                <Badge variant={statusConfig.variant} dot={statusConfig.dot} size="sm">
+                                  {statusConfig.label}
+                                </Badge>
+                              </td>
+                              <td className="px-5 py-3 text-right text-sm text-slate-400">
+                                {tournament.filled_slots}/{tournament.total_slots}
+                              </td>
+                              <td className="px-5 py-3 text-right text-sm font-bold text-gold-400">
+                                {formatCurrency(tournament.prize_pool)}
+                              </td>
+                              <td className="px-5 py-3 text-right">
+                                <Link
+                                  to={`/tournaments/${tournament.id}`}
+                                  aria-label={`View ${tournament.title}`}
+                                  className="p-1.5 rounded-lg hover:bg-arena-border text-slate-500 hover:text-white transition-colors inline-flex"
+                                >
+                                  <Eye size={14} />
+                                </Link>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
             </AccordionCard>
 
@@ -391,56 +400,58 @@ export function AdminDashboard() {
                   </form>
                 )}
                 {tenantLoading ? (
-                  <div className="px-5 py-8 text-slate-500 text-sm">Loading tenants...</div>
+                  <div className="arena-table-wrap"><table className="w-full"><tbody><SkeletonTableRows rows={4} cols={4} /></tbody></table></div>
                 ) : tenantRows.length === 0 ? (
                   <div className="px-5 py-8 text-slate-500 text-sm">No organizer tenants available.</div>
                 ) : (
-                  <table className="w-full">
-                    <thead>
-                      <tr className="border-b border-arena-border">
-                        <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Tenant</th>
-                        <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Owner</th>
-                        <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Tournaments</th>
-                        <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Revenue</th>
-                        <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Verified</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {tenantRows.map((tenant) => (
-                        <tr key={tenant.id} className="border-b border-arena-border/50 last:border-0 hover:bg-arena-hover transition-colors">
-                          <td className="px-5 py-3">
-                            <div className="flex items-center gap-3">
-                              <div
-                                className="w-8 h-8 rounded-lg flex items-center justify-center text-sm font-bold text-white"
-                                style={{ backgroundColor: tenant.primary_color || '#f59e0b' }}
-                              >
-                                {tenant.name[0]}
-                              </div>
-                              <div>
-                                <p className="text-sm font-semibold text-white">{tenant.name}</p>
-                                <p className="text-2xs text-slate-600">@{tenant.slug}</p>
-                              </div>
-                            </div>
-                          </td>
-                          <td className="px-5 py-3">
-                            <p className="text-sm text-slate-300">{tenant.owner_username || '—'}</p>
-                            {tenant.owner_email ? (
-                              <p className="text-2xs text-slate-600">{tenant.owner_email}</p>
-                            ) : null}
-                          </td>
-                          <td className="px-5 py-3 text-right text-sm text-slate-400">{tenant.tournaments}</td>
-                          <td className="px-5 py-3 text-right text-sm font-bold text-white">{formatCurrency(tenant.revenue)}</td>
-                          <td className="px-5 py-3 text-right">
-                            {tenant.verified ? (
-                              <CheckCircle size={16} className="text-success-400 ml-auto" />
-                            ) : (
-                              <Clock size={16} className="text-warning-400 ml-auto" />
-                            )}
-                          </td>
+                  <div className="arena-table-wrap">
+                    <table className="w-full">
+                      <thead>
+                        <tr className="border-b border-arena-border">
+                          <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Tenant</th>
+                          <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Owner</th>
+                          <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Tournaments</th>
+                          <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Revenue</th>
+                          <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Verified</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody>
+                        {tenantRows.map((tenant) => (
+                          <tr key={tenant.id} className="border-b border-arena-border/50 last:border-0 hover:bg-arena-hover transition-colors">
+                            <td className="px-5 py-3">
+                              <div className="flex items-center gap-3">
+                                <div
+                                  className="w-8 h-8 rounded-lg flex items-center justify-center text-sm font-bold text-white"
+                                  style={{ backgroundColor: tenant.primary_color || '#f59e0b' }}
+                                >
+                                  {tenant.name[0]}
+                                </div>
+                                <div>
+                                  <p className="text-sm font-semibold text-white">{tenant.name}</p>
+                                  <p className="text-2xs text-slate-600">@{tenant.slug}</p>
+                                </div>
+                              </div>
+                            </td>
+                            <td className="px-5 py-3">
+                              <p className="text-sm text-slate-300">{tenant.owner_username || '—'}</p>
+                              {tenant.owner_email ? (
+                                <p className="text-2xs text-slate-600">{tenant.owner_email}</p>
+                              ) : null}
+                            </td>
+                            <td className="px-5 py-3 text-right text-sm text-slate-400">{tenant.tournaments}</td>
+                            <td className="px-5 py-3 text-right text-sm font-bold text-white">{formatCurrency(tenant.revenue)}</td>
+                            <td className="px-5 py-3 text-right">
+                              {tenant.verified ? (
+                                <CheckCircle size={16} className="text-success-400 ml-auto" />
+                              ) : (
+                                <Clock size={16} className="text-warning-400 ml-auto" />
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 )}
             </AccordionCard>
           </div>

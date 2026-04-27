@@ -4,6 +4,7 @@ import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { Input, Select } from '../../components/ui/Input';
+import { SkeletonTableRows } from '../../components/ui/Skeleton';
 import { useNotification } from '../../context/NotificationContext';
 import {
   dashboardsApi,
@@ -260,7 +261,13 @@ export function AdminFinancePage() {
           </CardHeader>
           <CardBody className="p-0">
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading transactions...</div>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <tbody>
+                    <SkeletonTableRows rows={7} cols={7} />
+                  </tbody>
+                </table>
+              </div>
             ) : transactions.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No transactions available.</div>
             ) : (
@@ -359,7 +366,13 @@ export function AdminFinancePage() {
           </CardHeader>
           <CardBody className="p-0">
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading withdrawals...</div>
+              <div className="arena-table-wrap">
+                <table className="w-full min-w-[760px]">
+                  <tbody>
+                    <SkeletonTableRows rows={6} cols={6} />
+                  </tbody>
+                </table>
+              </div>
             ) : withdrawals.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No withdrawal requests available.</div>
             ) : (

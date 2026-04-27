@@ -391,25 +391,30 @@ class TournamentViewSet(viewsets.ModelViewSet):
         return timezone.localtime(tournament.start_date).strftime("%d %b %Y, %I:%M %p")
 
     def _issue_refunds_for_cancellation(self, tournament: Tournament):
-        registrations = (
+        registrations = list(
             Registration.objects.filter(
                 tournament=tournament,
                 payment_status=Registration.PaymentStatus.PAID,
             )
             .select_related("team__captain")
-            .all()
         )
-        for registration in registrations:
-            captain = registration.team.captain
-            existing_refund = Transaction.objects.filter(
-                user=captain,
+        if not registrations:
+            return
+
+        # Batch check: fetch all already-refunded registration IDs in one query
+        already_refunded_ids = set(
+            Transaction.objects.filter(
                 tournament=tournament,
                 type=Transaction.Type.REFUND,
-                description__icontains=str(registration.id),
-            ).exists()
-            if existing_refund:
+            )
+            .values_list("metadata__registration_id", flat=True)
+        )
+
+        for registration in registrations:
+            if str(registration.id) in already_refunded_ids:
                 continue
 
+            captain = registration.team.captain
             with db_transaction.atomic():
                 organizer = User.objects.select_for_update().get(id=tournament.organizer_id)
                 captain = User.objects.select_for_update().get(id=captain.id)

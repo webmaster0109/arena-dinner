@@ -62,9 +62,9 @@ export function AppFooter() {
             © {year} {websiteName.toUpperCase()} · INDIA
           </p>
           <div className="flex items-center gap-6 text-[11px] uppercase tracking-[0.2em] text-slate-500 font-mono">
-            <a href="#" className="hover:text-slate-300 transition-colors">Terms</a>
-            <a href="#" className="hover:text-slate-300 transition-colors">Privacy</a>
-            <a href="#" className="hover:text-slate-300 transition-colors">Fair Play</a>
+            <Link to="/terms" className="hover:text-slate-300 transition-colors">Terms</Link>
+            <Link to="/privacy" className="hover:text-slate-300 transition-colors">Privacy</Link>
+            <Link to="/fair-play" className="hover:text-slate-300 transition-colors">Fair Play</Link>
           </div>
         </div>
       </div>

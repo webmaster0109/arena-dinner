@@ -3,9 +3,23 @@ import { Link } from 'react-router-dom';
 import { Trophy, ExternalLink } from 'lucide-react';
 import { PageShell } from '../components/layout/PageShell';
 import { Badge } from '../components/ui/Badge';
+import { Skeleton, SkeletonTableRows } from '../components/ui/Skeleton';
 import { tournamentsApi, type LeaderboardEntryApi } from '../lib/api';
 import { formatCurrency, getGameConfig } from '../lib/utils';
 import type { Tournament } from '../types/database';
+
+function getTeamCode(teamName: string) {
+  const words = teamName.replace(/[^a-zA-Z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+  const code = words.length >= 2 ? `${words[0][0]}${words[1][0]}` : teamName.slice(0, 2);
+  return code.toUpperCase();
+}
+
+function getBadgeTone(index: number) {
+  if (index === 0) return '';
+  if (index === 1) return ' silver';
+  if (index === 2) return ' bronze';
+  return ' dark';
+}
 
 export function LeaderboardPage() {
   const [ongoingTournaments, setOngoingTournaments] = useState<Tournament[]>([]);
@@ -47,8 +61,19 @@ export function LeaderboardPage() {
         </div>
 
         {loading ? (
-          <div className="text-center py-20 arena-card">
-            <p className="text-slate-500 text-sm">Loading live standings...</p>
+          <div className="space-y-6">
+            {Array.from({ length: 2 }).map((_, i) => (
+              <div key={i} className="arena-card overflow-hidden">
+                <div className="h-32 skeleton-shimmer" />
+                <div className="px-6 py-4 flex gap-4">
+                  <Skeleton height={16} width={80} />
+                  <Skeleton height={16} width={60} />
+                </div>
+                <div className="arena-table-wrap"><table className="w-full">
+                  <tbody><SkeletonTableRows rows={6} cols={4} /></tbody>
+                </table></div>
+              </div>
+            ))}
           </div>
         ) : (
           ongoingTournaments.map((t) => {
@@ -94,7 +119,7 @@ export function LeaderboardPage() {
                 {entries.length === 0 ? (
                   <div className="p-6 text-center text-slate-500 text-sm">No standings available yet.</div>
                 ) : (
-                  <table className="w-full">
+                  <div className="arena-table-wrap"><table className="w-full">
                     <thead>
                       <tr className="border-b border-arena-border bg-arena-surface/50">
                         <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-6 py-3 w-12">#</th>
@@ -111,7 +136,15 @@ export function LeaderboardPage() {
                               {row.rank}
                             </span>
                           </td>
-                          <td className="px-4 py-3 text-sm font-semibold text-white">{row.team_name}</td>
+                          <td className="px-4 py-3">
+                            <span className="arena-team-cell">
+                              <span className={`arena-team-badge${getBadgeTone(i)}`}>{getTeamCode(row.team_name)}</span>
+                              <span>
+                                <span className="arena-team-main">{row.team_name}</span>
+                                <span className="arena-team-sub">{gameConfig.label} · Live</span>
+                              </span>
+                            </span>
+                          </td>
                           <td className="px-4 py-3 text-right text-sm font-bold text-danger-400">{row.kills}</td>
                           <td className="px-6 py-3 text-right">
                             <span className={`font-display font-bold ${i === 0 ? 'text-gold-400 text-lg' : 'text-white'}`}>
@@ -121,7 +154,7 @@ export function LeaderboardPage() {
                         </tr>
                       ))}
                     </tbody>
-                  </table>
+                  </table></div>
                 )}
               </div>
             );

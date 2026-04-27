@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { motion } from 'framer-motion';
 import { ArrowDownToLine, ArrowUpRight, CheckCircle, Phone, ShieldCheck, Trophy, Wallet } from 'lucide-react';
 import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { AccordionCard } from '../../components/ui/AccordionCard';
+import { SkeletonStatCard, SkeletonTableRows, SkeletonAccordionRows } from '../../components/ui/Skeleton';
 import { Button } from '../../components/ui/Button';
 import { Input, Select } from '../../components/ui/Input';
 import { useAuth } from '../../context/AuthContext';
@@ -17,6 +19,7 @@ import {
   type PlayerWithdrawalRecord,
 } from '../../lib/api';
 import { openCashfreeCheckout } from '../../lib/cashfree';
+import { cardReveal, cardStagger } from '../../lib/motion';
 import { formatCurrency } from '../../lib/utils';
 
 function getTransactionLabel(type: PlayerWalletTransaction['type']) {
@@ -378,13 +381,24 @@ export function PlayerWalletPage() {
 
   return (
     <PageShell variant="dashboard">
-      <div className="space-y-6">
-        <div>
+      <motion.div
+        className="space-y-6"
+        variants={cardStagger}
+        initial="initial"
+        animate="animate"
+      >
+        <motion.div variants={cardReveal}>
           <h1 className="font-display text-3xl font-bold text-white">Wallet</h1>
           <p className="text-slate-400 text-sm mt-1">Monitor balance, winnings, and transaction history</p>
-        </div>
+        </motion.div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        {loading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {Array.from({ length: 4 }).map((_, i) => <SkeletonStatCard key={i} />)}
+          </div>
+        ) : (
+        <motion.div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4" variants={cardStagger}>
+          <motion.div variants={cardReveal}>
           <Card>
             <CardBody>
               <div className="flex items-center gap-2 text-slate-500 text-xs uppercase tracking-wider">
@@ -396,6 +410,8 @@ export function PlayerWalletPage() {
               </p>
             </CardBody>
           </Card>
+          </motion.div>
+          <motion.div variants={cardReveal}>
           <Card>
             <CardBody>
               <div className="flex items-center gap-2 text-slate-500 text-xs uppercase tracking-wider">
@@ -405,6 +421,8 @@ export function PlayerWalletPage() {
               <p className="font-display text-2xl font-bold text-cyan-300 mt-1">{formatCurrency(data?.deposit_balance ?? 0)}</p>
             </CardBody>
           </Card>
+          </motion.div>
+          <motion.div variants={cardReveal}>
           <Card>
             <CardBody>
               <div className="flex items-center gap-2 text-slate-500 text-xs uppercase tracking-wider">
@@ -414,6 +432,8 @@ export function PlayerWalletPage() {
               <p className="font-display text-2xl font-bold text-gold-400 mt-1">{formatCurrency(data?.winning_balance ?? 0)}</p>
             </CardBody>
           </Card>
+          </motion.div>
+          <motion.div variants={cardReveal}>
           <Card>
             <CardBody>
               <div className="flex items-center gap-2 text-slate-500 text-xs uppercase tracking-wider">
@@ -423,8 +443,11 @@ export function PlayerWalletPage() {
               <p className="font-display text-2xl font-bold text-danger-400 mt-1">{formatCurrency(summary.entry_total)}</p>
             </CardBody>
           </Card>
-        </div>
+          </motion.div>
+        </motion.div>
+        )}
 
+        <motion.div variants={cardReveal}>
         <Card>
           <CardHeader>
             <h2 className="font-display text-lg font-bold text-white">Add Money</h2>
@@ -471,7 +494,9 @@ export function PlayerWalletPage() {
             </div>
           </CardBody>
         </Card>
+        </motion.div>
 
+        <motion.div variants={cardReveal}>
         <Card>
           <CardHeader>
             <div className="flex items-center gap-2">
@@ -699,14 +724,16 @@ export function PlayerWalletPage() {
             )}
           </CardBody>
         </Card>
+        </motion.div>
 
+        <motion.div variants={cardReveal}>
         <AccordionCard
           title={<h2 className="font-display text-lg font-bold text-white">Withdrawal History</h2>}
           headerRight={<span className="text-xs text-slate-500">Latest {withdrawals.length} requests</span>}
           bodyClassName="p-0"
         >
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading withdrawals...</div>
+              <SkeletonTableRows rows={4} cols={4} />
             ) : withdrawals.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No withdrawals yet.</div>
             ) : (
@@ -751,14 +778,16 @@ export function PlayerWalletPage() {
               </div>
             )}
         </AccordionCard>
+        </motion.div>
 
+        <motion.div variants={cardReveal}>
         <AccordionCard
           title={<h2 className="font-display text-lg font-bold text-white">Winning Timeline</h2>}
           headerRight={<span className="text-xs text-slate-500">Latest {winningHistory.length} rewards</span>}
           bodyClassName="p-0"
         >
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading winning rewards...</div>
+              <SkeletonAccordionRows rows={4} />
             ) : winningHistory.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No winning rewards credited yet.</div>
             ) : (
@@ -781,14 +810,16 @@ export function PlayerWalletPage() {
               </div>
             )}
         </AccordionCard>
+        </motion.div>
 
+        <motion.div variants={cardReveal}>
         <AccordionCard
           title={<h2 className="font-display text-lg font-bold text-white">Transaction History</h2>}
           headerRight={<span className="text-xs text-slate-500">Latest {transactions.length} records</span>}
           bodyClassName="p-0"
         >
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading transactions...</div>
+              <SkeletonTableRows rows={5} cols={4} />
             ) : transactions.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No wallet transactions yet.</div>
             ) : (
@@ -829,7 +860,8 @@ export function PlayerWalletPage() {
               </div>
             )}
         </AccordionCard>
-      </div>
+        </motion.div>
+      </motion.div>
     </PageShell>
   );
 }

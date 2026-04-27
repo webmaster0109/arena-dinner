@@ -1,5 +1,6 @@
 from django.urls import path
 
+from .async_views import async_site_settings_view, async_wallet_topup_create_order_view
 from .views import (
     AdminOrganizerListView,
     AdminUserCaptainAssignmentView,
@@ -44,7 +45,7 @@ from .views import (
 )
 
 urlpatterns = [
-    path("site-settings/", SiteSettingsView.as_view(), name="dashboard-site-settings"),
+    path("site-settings/", async_site_settings_view, name="dashboard-site-settings"),
     path("player/", PlayerDashboardView.as_view(), name="dashboard-player"),
     path("player/tournaments/", PlayerTournamentsView.as_view(), name="dashboard-player-tournaments"),
     path(
@@ -115,7 +116,7 @@ urlpatterns = [
         PlayerWithdrawalRequestView.as_view(),
         name="dashboard-player-wallet-withdrawals",
     ),
-    path("wallet/topup/create-order/", WalletTopupCreateOrderView.as_view(), name="dashboard-wallet-topup-order"),
+    path("wallet/topup/create-order/", async_wallet_topup_create_order_view, name="dashboard-wallet-topup-order"),
     path("wallet/topup/verify/", WalletTopupVerifyView.as_view(), name="dashboard-wallet-topup-verify"),
     path("wallet/topup/mark-failed/", WalletTopupMarkFailedView.as_view(), name="dashboard-wallet-topup-fail"),
     path("organizer/", OrganizerDashboardView.as_view(), name="dashboard-organizer"),

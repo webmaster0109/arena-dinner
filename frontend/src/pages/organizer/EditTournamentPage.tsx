@@ -5,6 +5,7 @@ import { PageShell } from '../../components/layout/PageShell';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
 import { ImageUploadField } from '../../components/ui/ImageUploadField';
+import { Skeleton, SkeletonText } from '../../components/ui/Skeleton';
 import { dashboardsApi, tournamentsApi } from '../../lib/api';
 import { useNotification } from '../../context/NotificationContext';
 import type { Tournament } from '../../types/database';
@@ -172,7 +173,23 @@ export function EditTournamentPage() {
   if (loading || !form || !tournament) {
     return (
       <PageShell variant="dashboard">
-        <div className="text-slate-400">Loading tournament details...</div>
+        <div className="max-w-3xl mx-auto space-y-6" aria-busy="true">
+          <div className="space-y-3">
+            <Skeleton height={16} width={140} />
+            <Skeleton height={34} width={260} />
+            <Skeleton height={14} width={200} />
+          </div>
+          <div className="arena-card p-5 space-y-4">
+            <Skeleton height={44} className="w-full" />
+            <Skeleton height={96} className="w-full" />
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <Skeleton height={44} className="w-full" />
+              <Skeleton height={44} className="w-full" />
+            </div>
+            <Skeleton height={180} className="w-full" />
+            <SkeletonText lines={4} />
+          </div>
+        </div>
       </PageShell>
     );
   }

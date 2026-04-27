@@ -1,9 +1,13 @@
-import React, { Suspense, lazy } from 'react';
+import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { AnimatePresence, motion } from 'framer-motion';
+import gsap from 'gsap';
+import { pageVariants } from './lib/motion';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { NotificationProvider } from './context/NotificationContext';
 import { SiteSettingsProvider, useSiteSettings } from './context/SiteSettingsContext';
 import { BrandLockup } from './components/layout/BrandLockup';
+import { Skeleton } from './components/ui/Skeleton';
 
 const LandingPage = lazy(() => import('./pages/LandingPage').then((m) => ({ default: m.LandingPage })));
 const TournamentsPage = lazy(() => import('./pages/TournamentsPage').then((m) => ({ default: m.TournamentsPage })));
@@ -13,6 +17,9 @@ const LiveLeaderboardPage = lazy(() => import('./pages/LiveLeaderboardPage').the
 const AboutPage = lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
 const NewsPage = lazy(() => import('./pages/NewsPage').then((m) => ({ default: m.NewsPage })));
 const NewsDetailPage = lazy(() => import('./pages/NewsDetailPage').then((m) => ({ default: m.NewsDetailPage })));
+const TermsPage = lazy(() => import('./pages/TermsPage').then((m) => ({ default: m.TermsPage })));
+const PrivacyPage = lazy(() => import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })));
+const FairPlayPage = lazy(() => import('./pages/FairPlayPage').then((m) => ({ default: m.FairPlayPage })));
 const LoginPage = lazy(() => import('./pages/auth/LoginPage').then((m) => ({ default: m.LoginPage })));
 const RegisterPage = lazy(() => import('./pages/auth/RegisterPage').then((m) => ({ default: m.RegisterPage })));
 const AdminRegisterPage = lazy(() => import('./pages/auth/AdminRegisterPage').then((m) => ({ default: m.AdminRegisterPage })));
@@ -41,25 +48,132 @@ const AdminNewsPage = lazy(() => import('./pages/admin/AdminNewsPage').then((m) 
 const AdminSupportTicketsPage = lazy(() => import('./pages/admin/AdminSupportTicketsPage').then((m) => ({ default: m.AdminSupportTicketsPage })));
 const ReferralDashboard = lazy(() => import('./pages/dashboard/ReferralDashboard').then((m) => ({ default: m.ReferralDashboard })));
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })));
+const Arena3DPage = lazy(() => import('./pages/Arena3DPage').then((m) => ({ default: m.Arena3DPage })));
 
+/* ── Initial app loader — GSAP counter + slide-up exit ───────────────────── */
+function AppLoader({ onDone }: { onDone: () => void }) {
+  const { settings } = useSiteSettings();
+  const websiteName = settings.website_name || 'ArenaDinner';
+  const loaderRef = useRef<HTMLDivElement>(null);
+  const numRef    = useRef<HTMLSpanElement>(null);
+  const barRef    = useRef<HTMLDivElement>(null);
+  const nameRef   = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const loader = loaderRef.current;
+    const num    = numRef.current;
+    const bar    = barRef.current;
+    const name   = nameRef.current;
+    if (!loader || !num || !bar || !name) return;
+
+    const tl = gsap.timeline({
+      onComplete: () => {
+        gsap.to(loader, {
+          yPercent: -100,
+          duration: 0.9,
+          ease: 'power3.inOut',
+          delay: 0.15,
+          onComplete: () => {
+            loader.style.display = 'none';
+            onDone();
+          },
+        });
+      },
+    });
+
+    /* name reveal */
+    tl.fromTo(name, { opacity: 0, y: 20 }, { opacity: 1, y: 0, duration: 0.5, ease: 'power3.out' });
+
+    /* count up 0 → 100 */
+    const obj = { v: 0 };
+    tl.to(obj, {
+      v: 100,
+      duration: 1.6,
+      ease: 'power2.inOut',
+      onUpdate() {
+        if (num) num.textContent = `${Math.round(obj.v)}%`;
+        if (bar) bar.style.transform = `scaleX(${obj.v / 100})`;
+      },
+    }, 0.1);
+  }, [onDone, websiteName]);
+
+  return (
+    <div
+      ref={loaderRef}
+      style={{
+        position: 'fixed', inset: 0, zIndex: 9999,
+        background: '#0c0c0c',
+        display: 'flex', flexDirection: 'column',
+        alignItems: 'center', justifyContent: 'center',
+        willChange: 'transform',
+      }}
+    >
+      {/* brand name */}
+      <div ref={nameRef} style={{ opacity: 0, marginBottom: 24 }}>
+        <BrandLockup
+          websiteName={websiteName}
+          websiteLogo={settings.website_logo}
+          className="justify-center"
+          logoContainerClassName="h-[2rem] w-[8rem]"
+          textClassName="font-display text-2xl font-bold text-white"
+        />
+      </div>
+
+      {/* percentage */}
+      <span
+        ref={numRef}
+        style={{
+          fontSize: 'clamp(4rem,14vw,9rem)',
+          fontWeight: 900,
+          lineHeight: 1,
+          color: '#fff',
+          fontVariantNumeric: 'tabular-nums',
+          letterSpacing: '-0.02em',
+        }}
+      >
+        0%
+      </span>
+
+      <div
+        className="skeleton-shimmer"
+        style={{ width: 148, height: 10, borderRadius: 999, marginTop: 18 }}
+        aria-hidden="true"
+      />
+
+      {/* progress bar */}
+      <div style={{
+        position: 'absolute', bottom: 0, left: 0, right: 0,
+        height: 3, background: 'rgba(255,255,255,.08)',
+      }}>
+        <div
+          ref={barRef}
+          style={{
+            height: '100%',
+            background: '#c8f03a',
+            transformOrigin: 'left',
+            transform: 'scaleX(0)',
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+/* ── Route-level suspense spinner (fast fallback, not the full loader) ────── */
 function LoadingScreen() {
   const { settings } = useSiteSettings();
   const websiteName = settings.website_name || 'ArenaDinner';
-  const websiteLogo = settings.website_logo;
   return (
-    <div className="min-h-screen app-page-bg arena-app flex items-center justify-center">
-      <div className="flex flex-col items-center gap-4">
-        <BrandLockup
-          websiteName={websiteName}
-          websiteLogo={websiteLogo}
-          className="justify-center"
-          logoContainerClassName="h-[2.35rem] w-[8.75rem] sm:w-[10.25rem]"
-          textClassName="font-display text-2xl font-bold text-white"
-        />
-        <div className="w-12 h-12 rounded-xl bg-gold-500/20 border border-gold-500/30 flex items-center justify-center">
-          <div className="w-6 h-6 rounded-full border-2 border-gold-500 border-t-transparent animate-spin" />
+    <div className="min-h-screen app-page-bg arena-app flex items-center justify-center" aria-busy="true" aria-label={`Loading ${websiteName}`}>
+      <div className="arena-card p-6 w-[min(22rem,calc(100vw-2rem))] space-y-4">
+        <div className="flex items-center gap-3">
+          <Skeleton height={44} width={44} />
+          <div className="flex-1 space-y-2">
+            <Skeleton height={16} width="70%" />
+            <Skeleton height={10} width="45%" />
+          </div>
         </div>
-        <p className="text-sm text-slate-500 font-medium">Loading {websiteName}...</p>
+        <Skeleton height={4} className="w-full" rounded="none" />
       </div>
     </div>
   );
@@ -127,12 +241,21 @@ function MaintenanceGate({ children }: { children: React.ReactNode }) {
   return <MaintenanceScreen />;
 }
 
-function AppRoutes() {
+function AnimatedRoutes() {
+  const location = useLocation();
   return (
-    <MaintenanceGate>
-      <Suspense fallback={<LoadingScreen />}>
-        <Routes>
-        <Route path="/" element={<LandingPage />} />
+    <AnimatePresence mode="wait" initial={false}>
+      <motion.div
+        key={location.pathname}
+        variants={pageVariants}
+        initial="initial"
+        animate="animate"
+        exit="exit"
+        style={{ minHeight: '100%' }}
+      >
+        <Routes location={location}>
+          <Route path="/" element={<LandingPage />} />
+          <Route path="/arena3d" element={<Arena3DPage />} />
         <Route path="/tournaments" element={<TournamentsPage />} />
         <Route path="/tournaments/:id" element={<TournamentDetailPage />} />
         <Route path="/leaderboard" element={<LeaderboardPage />} />
@@ -142,6 +265,9 @@ function AppRoutes() {
         <Route path="/news/:slug" element={<NewsDetailPage />} />
         <Route path="/blogs" element={<NewsPage />} />
         <Route path="/blogs/:slug" element={<NewsDetailPage />} />
+        <Route path="/terms" element={<TermsPage />} />
+        <Route path="/privacy" element={<PrivacyPage />} />
+        <Route path="/fair-play" element={<FairPlayPage />} />
         <Route path="/login" element={
           <PublicOnlyRoute>
             <LoginPage />
@@ -318,10 +444,32 @@ function AppRoutes() {
           </ProtectedRoute>
         } />
 
-        <Route path="*" element={<NotFoundPage />} />
+          <Route path="*" element={<NotFoundPage />} />
         </Routes>
+      </motion.div>
+    </AnimatePresence>
+  );
+}
+
+function AppRoutes() {
+  return (
+    <MaintenanceGate>
+      <Suspense fallback={<LoadingScreen />}>
+        <AnimatedRoutes />
       </Suspense>
     </MaintenanceGate>
+  );
+}
+
+function AppInner() {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <>
+      {!loaded && <AppLoader onDone={() => setLoaded(true)} />}
+      <div style={{ opacity: loaded ? 1 : 0, transition: 'opacity 0.4s ease' }}>
+        <AppRoutes />
+      </div>
+    </>
   );
 }
 
@@ -331,7 +479,7 @@ export default function App() {
       <SiteSettingsProvider>
         <NotificationProvider>
           <AuthProvider>
-            <AppRoutes />
+            <AppInner />
           </AuthProvider>
         </NotificationProvider>
       </SiteSettingsProvider>

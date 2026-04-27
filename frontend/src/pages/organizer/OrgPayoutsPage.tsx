@@ -5,6 +5,7 @@ import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
+import { SkeletonTableRows } from '../../components/ui/Skeleton';
 import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
 import { useSiteSettings } from '../../context/SiteSettingsContext';
@@ -227,11 +228,17 @@ export function OrgPayoutsPage() {
           </CardHeader>
           <CardBody className="p-0">
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading payments...</div>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <tbody>
+                    <SkeletonTableRows rows={5} cols={5} />
+                  </tbody>
+                </table>
+              </div>
             ) : participantPayments.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No participant payment records available.</div>
             ) : (
-              <table className="w-full">
+              <div className="arena-table-wrap"><table className="w-full">
                 <thead>
                   <tr className="border-b border-arena-border">
                     <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Player</th>
@@ -255,7 +262,7 @@ export function OrgPayoutsPage() {
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </table></div>
             )}
           </CardBody>
         </Card>
@@ -266,11 +273,17 @@ export function OrgPayoutsPage() {
           </CardHeader>
           <CardBody className="p-0">
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading wallet records...</div>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <tbody>
+                    <SkeletonTableRows rows={5} cols={5} />
+                  </tbody>
+                </table>
+              </div>
             ) : walletTransactions.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No wallet transactions yet.</div>
             ) : (
-              <table className="w-full">
+              <div className="arena-table-wrap"><table className="w-full">
                 <thead>
                   <tr className="border-b border-arena-border">
                     <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Type</th>
@@ -291,7 +304,7 @@ export function OrgPayoutsPage() {
                     </tr>
                   ))}
                 </tbody>
-              </table>
+              </table></div>
             )}
           </CardBody>
         </Card>
@@ -302,12 +315,19 @@ export function OrgPayoutsPage() {
           </CardHeader>
           <CardBody className="p-0">
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading payouts...</div>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <tbody>
+                    <SkeletonTableRows rows={5} cols={5} />
+                  </tbody>
+                </table>
+              </div>
             ) : payoutTransactions.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No payout records available.</div>
             ) : (
-              <table className="w-full">
-                <thead>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <thead>
                   <tr className="border-b border-arena-border">
                     <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Winner</th>
                     <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Tournament</th>
@@ -316,7 +336,7 @@ export function OrgPayoutsPage() {
                     <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Time</th>
                   </tr>
                 </thead>
-                <tbody>
+                  <tbody>
                   {payoutTransactions.map((record) => (
                     <tr key={record.id} className="border-b border-arena-border/50 last:border-0">
                       <td className="px-5 py-3 text-sm text-white font-semibold">{record.winner?.username ?? '—'}</td>
@@ -326,8 +346,9 @@ export function OrgPayoutsPage() {
                       <td className="px-5 py-3 text-right text-sm text-slate-500">{formatDateTime(record.created_at)}</td>
                     </tr>
                   ))}
-                </tbody>
-              </table>
+                  </tbody>
+                </table>
+              </div>
             )}
           </CardBody>
         </Card>

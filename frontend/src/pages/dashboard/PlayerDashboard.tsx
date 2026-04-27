@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardHeader, CardBody } from '../../components/ui/Card';
+import { SkeletonStatCard, SkeletonTournamentCard, Skeleton, SkeletonText } from '../../components/ui/Skeleton';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { TournamentCard } from '../../components/tournament/TournamentCard';
@@ -63,7 +64,38 @@ export function PlayerDashboard() {
   if (loading) {
     return (
       <PageShell variant="dashboard">
-        <div className="text-slate-400">Loading dashboard...</div>
+        <div className="space-y-6">
+          <div className="flex items-center justify-between">
+            <div className="space-y-2">
+              <Skeleton height={32} width={240} />
+              <Skeleton height={14} width={180} />
+            </div>
+            <Skeleton height={36} width={160} rounded="lg" />
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {Array.from({ length: 4 }).map((_, i) => <SkeletonStatCard key={i} />)}
+          </div>
+          <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+            <div className="xl:col-span-2 space-y-4">
+              <Skeleton height={22} width={160} />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <SkeletonTournamentCard />
+                <SkeletonTournamentCard />
+              </div>
+            </div>
+            <div className="space-y-4">
+              <div className="arena-card p-5 space-y-3">
+                <Skeleton height={18} width={100} />
+                {Array.from({ length: 4 }).map((_, i) => (
+                  <div key={i} className="flex items-center gap-3">
+                    <Skeleton height={36} width={36} rounded="full" />
+                    <SkeletonText lines={2} className="flex-1" />
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
       </PageShell>
     );
   }

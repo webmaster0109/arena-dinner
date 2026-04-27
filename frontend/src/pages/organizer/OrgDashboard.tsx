@@ -13,6 +13,7 @@ import { Select } from '../../components/ui/Input';
 import { useAuth } from '../../context/AuthContext';
 import { dashboardsApi, type OrganizerDashboardData } from '../../lib/api';
 import { formatCurrency, getStatusConfig, getGameConfig } from '../../lib/utils';
+import { SkeletonStatCard, SkeletonTableRows, SkeletonAccordionRows } from '../../components/ui/Skeleton';
 
 export function OrgDashboard() {
   const { profile } = useAuth();
@@ -110,29 +111,35 @@ export function OrgDashboard() {
           </Card>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          {[
-            { label: 'Total Entries Collected', value: formatCurrency(stats.total_entries_collected), change: '', up: true },
-            { label: 'Prizes Distributed', value: formatCurrency(stats.prizes_distributed), change: '', up: true },
-            { label: 'Net Revenue', value: formatCurrency(stats.net_revenue), change: '', up: true },
-            { label: 'Active Tournaments', value: stats.active_tournaments.toString(), change: '', up: true },
-          ].map((stat) => (
-            <Card key={stat.label}>
-              <CardBody className="flex items-start gap-3">
-                <div className="flex-1 min-w-0">
-                  <p className="text-2xl font-bold font-display text-white">{stat.value}</p>
-                  <p className="text-2xs text-slate-500 uppercase tracking-wider mt-1">{stat.label}</p>
-                </div>
-                {stat.change && (
-                  <span className="flex items-center gap-1 text-xs font-bold text-success-400 flex-shrink-0">
-                    <ArrowUpRight size={12} />
-                    {stat.change}
-                  </span>
-                )}
-              </CardBody>
-            </Card>
-          ))}
-        </div>
+        {loading ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {Array.from({ length: 4 }).map((_, i) => <SkeletonStatCard key={i} />)}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            {[
+              { label: 'Total Entries Collected', value: formatCurrency(stats.total_entries_collected), change: '', up: true },
+              { label: 'Prizes Distributed', value: formatCurrency(stats.prizes_distributed), change: '', up: true },
+              { label: 'Net Revenue', value: formatCurrency(stats.net_revenue), change: '', up: true },
+              { label: 'Active Tournaments', value: stats.active_tournaments.toString(), change: '', up: true },
+            ].map((stat) => (
+              <Card key={stat.label}>
+                <CardBody className="flex items-start gap-3">
+                  <div className="flex-1 min-w-0">
+                    <p className="text-2xl font-bold font-display text-white">{stat.value}</p>
+                    <p className="text-2xs text-slate-500 uppercase tracking-wider mt-1">{stat.label}</p>
+                  </div>
+                  {stat.change && (
+                    <span className="flex items-center gap-1 text-xs font-bold text-success-400 flex-shrink-0">
+                      <ArrowUpRight size={12} />
+                      {stat.change}
+                    </span>
+                  )}
+                </CardBody>
+              </Card>
+            ))}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2">
@@ -146,11 +153,11 @@ export function OrgDashboard() {
               bodyClassName="p-0"
             >
                 {loading ? (
-                  <div className="px-5 py-8 text-slate-500 text-sm">Loading tournaments...</div>
+                  <div className="arena-table-wrap"><table className="w-full"><tbody><SkeletonTableRows rows={5} cols={5} /></tbody></table></div>
                 ) : tournaments.length === 0 ? (
                   <div className="px-5 py-8 text-slate-500 text-sm">No tournaments created yet.</div>
                 ) : (
-                  <table className="w-full">
+                  <div className="arena-table-wrap"><table className="w-full">
                     <thead>
                       <tr className="border-b border-arena-border">
                         <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Tournament</th>
@@ -211,7 +218,7 @@ export function OrgDashboard() {
                         );
                       })}
                     </tbody>
-                  </table>
+                  </table></div>
                 )}
             </AccordionCard>
           </div>
@@ -250,7 +257,9 @@ export function OrgDashboard() {
               headerRight={<span className="text-xs text-slate-500">{recentRegistrations.length} records</span>}
               bodyClassName="space-y-3 pt-0"
             >
-                {recentRegistrations.length === 0 ? (
+                {loading ? (
+                  <SkeletonAccordionRows rows={4} />
+                ) : recentRegistrations.length === 0 ? (
                   <p className="text-sm text-slate-500">No recent registrations yet.</p>
                 ) : (
                   recentRegistrations.map((registration) => (

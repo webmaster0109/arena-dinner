@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import {
   AlertTriangle,
+  BarChart3,
   Bell,
   CheckCircle2,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Newspaper,
   Settings,
   Skull,
   Trophy,
@@ -20,6 +22,7 @@ import { useSiteSettings } from '../../context/SiteSettingsContext';
 import { notificationsApi } from '../../lib/api';
 import type { Notification as AppNotification } from '../../types/database';
 import { Badge } from '../ui/Badge';
+import { Skeleton } from '../ui/Skeleton';
 import { BrandLockup } from './BrandLockup';
 
 function getNotificationIcon(type: AppNotification['type']) {
@@ -146,10 +149,10 @@ export function Navbar() {
   };
 
   const navLinks = [
-    { label: 'About', path: '/about' },
-    { label: 'Tournaments', path: '/tournaments' },
-    { label: 'Leaderboards', path: '/leaderboard' },
-    { label: 'News', path: '/news' },
+    { label: 'About', path: '/about', icon: Info },
+    { label: 'Tournaments', path: '/tournaments', icon: Trophy },
+    { label: 'Leaderboards', path: '/leaderboard', icon: BarChart3 },
+    { label: 'News', path: '/news', icon: Newspaper },
   ];
 
   const isActive = (path: string) => location.pathname.startsWith(path);
@@ -242,7 +245,17 @@ export function Navbar() {
 
                       <div className="max-h-80 overflow-y-auto">
                         {notificationsLoading && notifications.length === 0 ? (
-                          <div className="px-4 py-6 text-sm text-slate-500">Loading notifications...</div>
+                          <div className="px-4 py-4 space-y-3" aria-busy="true">
+                            {Array.from({ length: 3 }).map((_, i) => (
+                              <div key={i} className="flex items-start gap-3">
+                                <Skeleton height={30} width={30} rounded="full" />
+                                <div className="flex-1 space-y-2">
+                                  <Skeleton height={12} width="85%" />
+                                  <Skeleton height={10} width="55%" />
+                                </div>
+                              </div>
+                            ))}
+                          </div>
                         ) : notifications.length === 0 ? (
                           <div className="px-4 py-6 text-sm text-slate-500">No notifications yet.</div>
                         ) : (
@@ -406,25 +419,32 @@ export function Navbar() {
 
         {menuOpen && (
           <div id="mobile-nav-menu" className="md:hidden border-t border-arena-border/90 py-3 animate-slide-in-up motion-reduce:animate-none">
-            {navLinks.map((link) => (
-              <Link
-                key={link.path}
-                to={link.path}
-                onClick={() => setMenuOpen(false)}
-                className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
-              >
-                <Trophy size={16} />
-                {link.label}
-              </Link>
-            ))}
+            {navLinks.map((link) => {
+              const LinkIcon = link.icon;
+              return (
+                <Link
+                  key={link.path}
+                  to={link.path}
+                  onClick={() => setMenuOpen(false)}
+                  className="group flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
+                >
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 transition-colors group-hover:text-gold-300">
+                    <LinkIcon size={16} strokeWidth={1.9} />
+                  </span>
+                  <span>{link.label}</span>
+                </Link>
+              );
+            })}
             {user && (
               <Link
                 to={getDashboardPath()}
                 onClick={() => setMenuOpen(false)}
-                className="flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
+                className="group flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
               >
-                <LayoutDashboard size={16} />
-                Dashboard
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 transition-colors group-hover:text-gold-300">
+                  <LayoutDashboard size={16} strokeWidth={1.9} />
+                </span>
+                <span>Dashboard</span>
               </Link>
             )}
           </div>

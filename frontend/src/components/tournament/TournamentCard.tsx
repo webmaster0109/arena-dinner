@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { ArrowRight, Clock, Zap } from 'lucide-react';
+import { ArrowRight, Clock, Star } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { Tournament } from '../../types/database';
 import { Badge } from '../ui/Badge';
@@ -127,7 +127,7 @@ export function TournamentCard({
             )}
             {tournament.mvp_prize > 0 && (
               <p className="mt-2 text-xs text-cyan-400 inline-flex items-center gap-1.5">
-                <Zap size={12} />
+                <Star size={12} fill="currentColor" />
                 MVP Prize: {formatCurrency(tournament.mvp_prize)}
               </p>
             )}

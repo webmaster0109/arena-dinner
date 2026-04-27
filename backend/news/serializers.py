@@ -30,6 +30,10 @@ class NewsPostSerializer(serializers.ModelSerializer):
             "excerpt",
             "content",
             "cover_image_url",
+            "category",
+            "source_name",
+            "source_url",
+            "read_time_minutes",
             "is_published",
             "published_at",
             "author_username",
@@ -53,6 +57,10 @@ class NewsPostCreateUpdateSerializer(serializers.ModelSerializer):
             "excerpt",
             "content",
             "cover_image_url",
+            "category",
+            "source_name",
+            "source_url",
+            "read_time_minutes",
             "is_published",
             "published_at",
         ]
@@ -97,7 +105,7 @@ class NewsPostCreateUpdateSerializer(serializers.ModelSerializer):
             instance.slug = _build_unique_slug(title, exclude_id=instance.id)
             instance.title = title
 
-        for field in ("excerpt", "content", "cover_image_url"):
+        for field in ("excerpt", "content", "cover_image_url", "category", "source_name", "source_url", "read_time_minutes"):
             if field in validated_data:
                 value = validated_data[field]
                 if isinstance(value, str):

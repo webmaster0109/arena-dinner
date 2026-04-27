@@ -5,6 +5,7 @@ import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardBody } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { Badge } from '../../components/ui/Badge';
+import { Skeleton, SkeletonTournamentCard } from '../../components/ui/Skeleton';
 import { TournamentCard } from '../../components/tournament/TournamentCard';
 import { formatCurrency } from '../../lib/utils';
 import { tournamentsApi } from '../../lib/api';
@@ -122,9 +123,16 @@ export function OrgTournamentsPage() {
 
         <div className="grid grid-cols-1 gap-4">
           {loading ? (
-            <Card>
-              <CardBody className="text-slate-500 text-sm">Loading tournaments...</CardBody>
-            </Card>
+            Array.from({ length: 3 }).map((_, i) => (
+              <div key={i} className="space-y-2" aria-busy="true">
+                <SkeletonTournamentCard />
+                <div className="arena-card p-2.5 flex items-center justify-end gap-2">
+                  {Array.from({ length: 4 }).map((__, actionIndex) => (
+                    <Skeleton key={actionIndex} height={34} width={34} />
+                  ))}
+                </div>
+              </div>
+            ))
           ) : tournaments.length === 0 ? (
             <Card>
               <CardBody className="text-slate-500 text-sm">No tournaments created yet.</CardBody>

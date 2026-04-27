@@ -5,6 +5,8 @@ import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
+import { OptimizedImage } from '../../components/ui/OptimizedImage';
+import { Skeleton, SkeletonText } from '../../components/ui/Skeleton';
 import { useNotification } from '../../context/NotificationContext';
 import { useAuth } from '../../context/AuthContext';
 import { ApiError, dashboardsApi, type TeamSearchResponse } from '../../lib/api';
@@ -105,11 +107,29 @@ export function SearchTeamsPage() {
         </Card>
 
         {loading ? (
-          <Card className="arena-card-premium">
-            <CardBody>
-              <p className="text-sm text-slate-500">Loading teams...</p>
-            </CardBody>
-          </Card>
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4" aria-busy="true">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <Card key={i} className="arena-card-premium">
+                <CardBody className="space-y-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <Skeleton height={44} width={44} />
+                      <div className="space-y-2">
+                        <Skeleton height={18} width={140} />
+                        <Skeleton height={12} width={90} />
+                      </div>
+                    </div>
+                    <Skeleton height={24} width={80} rounded="full" />
+                  </div>
+                  <SkeletonText lines={2} />
+                  <div className="flex justify-between gap-3">
+                    <Skeleton height={32} width={96} />
+                    <Skeleton height={32} width={110} />
+                  </div>
+                </CardBody>
+              </Card>
+            ))}
+          </div>
         ) : results.length === 0 ? (
           <Card className="arena-card-premium">
             <CardBody>
@@ -130,7 +150,15 @@ export function SearchTeamsPage() {
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="w-11 h-11 rounded-xl border border-arena-border bg-arena-surface overflow-hidden flex-shrink-0">
                           {team.logo_url ? (
-                            <img src={team.logo_url} alt={`${team.name} logo`} className="w-full h-full object-cover" />
+                            <OptimizedImage
+                              src={team.logo_url}
+                              alt={`${team.name} logo`}
+                              width={44}
+                              height={44}
+                              pictureClassName="block w-full h-full"
+                              className="w-full h-full object-cover"
+                              fit="cover"
+                            />
                           ) : (
                             <div className="w-full h-full flex items-center justify-center text-sm text-slate-400 font-bold">
                               {team.name.charAt(0).toUpperCase()}

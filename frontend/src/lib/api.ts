@@ -268,6 +268,7 @@ export interface PlayerTeamMember {
   avatar_url: string | null;
   in_game_name: string;
   is_captain: boolean;
+  optimistic?: boolean;
 }
 
 export interface PlayerTeamInvitation {
@@ -288,6 +289,7 @@ export interface PlayerTeamInvitation {
   responded_at: string | null;
   created_at: string;
   updated_at: string;
+  optimistic?: boolean;
 }
 
 export interface PlayerTeamJoinRequest {
@@ -893,6 +895,10 @@ export interface NewsPost {
   excerpt: string;
   content: string;
   cover_image_url: string | null;
+  category: 'bgmi' | 'free_fire' | 'cod_mobile' | 'general';
+  source_name: string | null;
+  source_url: string | null;
+  read_time_minutes: number;
   is_published: boolean;
   published_at: string | null;
   author_username: string | null;
@@ -905,6 +911,10 @@ export interface NewsPostPayload {
   excerpt: string;
   content: string;
   cover_image_url?: string | null;
+  category?: NewsPost['category'];
+  source_name?: string | null;
+  source_url?: string | null;
+  read_time_minutes?: number;
   is_published: boolean;
   published_at?: string | null;
 }
@@ -1713,10 +1723,11 @@ export const dashboardsApi = {
 };
 
 export const newsApi = {
-  async list(params?: { limit?: number; q?: string }) {
+  async list(params?: { limit?: number; q?: string; category?: string }) {
     const query = new URLSearchParams();
     if (params?.limit) query.set('limit', String(params.limit));
     if (params?.q) query.set('q', params.q);
+    if (params?.category) query.set('category', params.category);
     const suffix = query.toString() ? `?${query.toString()}` : '';
     const payload = await apiRequest<{ results: NewsPost[] }>(`/news/${suffix}`, { method: 'GET' }, false);
     return payload.results;
@@ -1726,9 +1737,10 @@ export const newsApi = {
     return apiRequest<NewsPost>(`/news/${slug}/`, { method: 'GET' }, false);
   },
 
-  async adminList(params?: { q?: string }) {
+  async adminList(params?: { q?: string; category?: string }) {
     const query = new URLSearchParams();
     if (params?.q) query.set('q', params.q);
+    if (params?.category) query.set('category', params.category);
     const suffix = query.toString() ? `?${query.toString()}` : '';
     const payload = await apiRequest<{ results: NewsPost[] }>(`/news/admin/${suffix}`);
     return payload.results;

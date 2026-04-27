@@ -90,26 +90,38 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
-# DATABASES = {
-#     "default": {
-#         "ENGINE": "django.db.backends.sqlite3",
-#         "NAME": BASE_DIR / os.getenv("SQLITE_NAME", "db.sqlite3"),
-#     }
-# }
-
 DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': os.getenv('DB_NAME'),
-        'USER': os.getenv('DB_USER'),
-        'PASSWORD': os.getenv('DB_PASSWORD'),
-        'HOST': os.getenv('DB_HOST'),
-        'PORT': os.getenv('DB_PORT', '5432'),
-        'OPTIONS': {
-            'sslmode': os.getenv('SSL_MODE', 'require'),
+    "default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.getenv("DB_NAME"),
+        "USER": os.getenv("DB_USER"),
+        "PASSWORD": os.getenv("DB_PASSWORD"),
+        "HOST": os.getenv("DB_HOST"),
+        "PORT": os.getenv("DB_PORT", "5432"),
+        "OPTIONS": {
+            "sslmode": os.getenv("SSL_MODE", "require"),
         },
     }
 }
+
+# Replica is optional — only activated when DB_REPLICA_HOST is set.
+if os.getenv("DB_REPLICA_HOST"):
+    DATABASES["replica"] = {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.getenv("DB_REPLICA_NAME", os.getenv("DB_NAME")),
+        "USER": os.getenv("DB_REPLICA_USER", os.getenv("DB_USER")),
+        "PASSWORD": os.getenv("DB_REPLICA_PASSWORD", os.getenv("DB_PASSWORD")),
+        "HOST": os.getenv("DB_REPLICA_HOST"),
+        "PORT": os.getenv("DB_REPLICA_PORT", "5432"),
+        "OPTIONS": {
+            "sslmode": os.getenv("SSL_MODE", "require"),
+        },
+        "TEST": {
+            # Point replica at default DB during test runs — no second DB needed.
+            "MIRROR": "default",
+        },
+    }
+    DATABASE_ROUTERS = ["config.db_router.ReplicaRouter"]
 
 AUTH_USER_MODEL = "accounts.User"
 
@@ -222,6 +234,11 @@ IMAGEKIT_URL_ENDPOINT = os.getenv("IMAGEKIT_URL_ENDPOINT", "").strip().rstrip("/
 IMAGEKIT_UPLOAD_BASE_FOLDER = os.getenv("IMAGEKIT_UPLOAD_BASE_FOLDER", "/arenadinner").strip() or "/arenadinner"
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0").strip()
+ASYNC_DB_ENABLED = env_bool("ASYNC_DB_ENABLED", False)
+ASYNC_DB_POOL_MIN_SIZE = int(os.getenv("ASYNC_DB_POOL_MIN_SIZE", "1"))
+ASYNC_DB_POOL_MAX_SIZE = int(os.getenv("ASYNC_DB_POOL_MAX_SIZE", "10"))
+ASYNC_DB_CONNECT_TIMEOUT = int(os.getenv("ASYNC_DB_CONNECT_TIMEOUT", "2"))
+ASYNC_DB_COMMAND_TIMEOUT = int(os.getenv("ASYNC_DB_COMMAND_TIMEOUT", "5"))
 
 if "channels" in INSTALLED_APPS:
     CHANNEL_LAYERS = {

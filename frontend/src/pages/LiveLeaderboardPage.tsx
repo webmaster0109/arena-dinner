@@ -2,11 +2,12 @@ import { useEffect, useMemo, useState } from 'react';
 import { useParams, Link, useLocation } from 'react-router-dom';
 import {
   ArrowLeft, TrendingUp, TrendingDown, Minus,
-  Skull, Maximize2, RefreshCw, Play, Flag, Save, Plus
+  Skull, Maximize2, RefreshCw, Play, Flag, Save, Plus, Crown, Star
 } from 'lucide-react';
 import { useRealtimeLeaderboard } from '../hooks/useRealtimeLeaderboard';
 import { formatCurrency, getGameConfig } from '../lib/utils';
 import { Badge } from '../components/ui/Badge';
+import { Skeleton, SkeletonTableRows } from '../components/ui/Skeleton';
 import { tournamentsApi, type KillFeedEventApi, type LiveControlData, type PrizeDistributionApi } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { useNotification } from '../context/NotificationContext';
@@ -24,6 +25,19 @@ interface ControlRow {
 }
 
 type TournamentWithLegacyOwner = Tournament & { organizer?: string };
+
+function getTeamCode(teamName: string) {
+  const words = teamName.replace(/[^a-zA-Z0-9 ]/g, ' ').split(/\s+/).filter(Boolean);
+  const code = words.length >= 2 ? `${words[0][0]}${words[1][0]}` : teamName.slice(0, 2);
+  return code.toUpperCase();
+}
+
+function getBadgeTone(rank: number) {
+  if (rank === 1) return '';
+  if (rank === 2) return ' silver';
+  if (rank === 3) return ' bronze';
+  return ' dark';
+}
 
 export function LiveLeaderboardPage() {
   const { matchId } = useParams<{ matchId: string }>();
@@ -468,8 +482,41 @@ export function LiveLeaderboardPage() {
   if (tournamentLoading) {
     return (
       <PageShell variant={shellVariant} showFooter={false}>
-        <div className="min-h-[calc(100vh-64px)] app-page-bg arena-app flex items-center justify-center px-6">
-          <p className="text-slate-400">Loading leaderboard...</p>
+        <div className="min-h-[calc(100vh-64px)] app-page-bg arena-app px-4 sm:px-6 py-6" aria-busy="true">
+          <div className="max-w-6xl mx-auto space-y-6">
+            <div className="arena-card p-5 flex items-center justify-between gap-4">
+              <div className="space-y-2">
+                <Skeleton height={22} width={180} />
+                <Skeleton height={14} width={120} />
+              </div>
+              <Skeleton height={40} width={120} />
+            </div>
+            <div className="grid grid-cols-1 xl:grid-cols-4 gap-6">
+              <div className="xl:col-span-3 arena-card overflow-hidden">
+                <div className="px-5 py-3 border-b border-arena-border">
+                  <Skeleton height={24} width={160} />
+                </div>
+                <div className="arena-table-wrap">
+                  <table className="w-full">
+                    <tbody>
+                      <SkeletonTableRows rows={8} cols={6} />
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+              <div className="space-y-4">
+                <div className="arena-card p-4 space-y-3">
+                  <Skeleton height={18} width={110} />
+                  <Skeleton height={34} className="w-full" />
+                  <Skeleton height={34} className="w-full" />
+                </div>
+                <div className="arena-card p-4 space-y-3">
+                  <Skeleton height={18} width={130} />
+                  <Skeleton height={42} className="w-full" />
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </PageShell>
     );
@@ -568,7 +615,17 @@ export function LiveLeaderboardPage() {
 
                 <div className="px-5 py-4">
                   {prizeDistributionLoading ? (
-                    <p className="text-sm text-slate-500">Loading prize distribution...</p>
+                    <div className="space-y-3" aria-busy="true">
+                      <div className="flex items-center justify-between gap-3">
+                        <Skeleton height={16} width="55%" />
+                        <Skeleton height={16} width={150} />
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {Array.from({ length: 3 }).map((_, i) => (
+                          <Skeleton key={i} height={96} className="w-full" />
+                        ))}
+                      </div>
+                    </div>
                   ) : !prizeDistribution ? (
                     <p className="text-sm text-slate-500">Prize distribution not available yet.</p>
                   ) : (
@@ -683,8 +740,8 @@ export function LiveLeaderboardPage() {
                             </td>
                             <td className="px-3 py-3.5">
                               <div className="flex items-center gap-3">
-                                <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-slate-700 to-slate-800 border border-arena-border flex items-center justify-center text-sm font-bold text-slate-300 flex-shrink-0">
-                                  {entry.teamName[0]}
+                                <div className={`arena-team-badge${getBadgeTone(entry.rank)}`}>
+                                  {getTeamCode(entry.teamName)}
                                 </div>
                                 <div className="flex items-center gap-2 flex-wrap">
                                   <span className={`font-semibold ${i < 3 ? 'text-white' : 'text-slate-300'}`}>
@@ -753,7 +810,13 @@ export function LiveLeaderboardPage() {
                 </div>
 
                 {controlLoading ? (
-                  <p className="text-sm text-slate-500">Loading control data...</p>
+                  <div className="arena-table-wrap" aria-busy="true">
+                    <table className="w-full">
+                      <tbody>
+                        <SkeletonTableRows rows={5} cols={3} />
+                      </tbody>
+                    </table>
+                  </div>
                 ) : controlRows.length === 0 ? (
                   <p className="text-sm text-slate-500">No registered teams available for live control.</p>
                 ) : (
@@ -858,7 +921,11 @@ export function LiveLeaderboardPage() {
               </div>
               <div className="p-3 space-y-2 min-h-[200px]">
                 {killFeedLoading ? (
-                  <p className="text-xs text-slate-600 text-center py-4">Loading feed...</p>
+                  <div className="space-y-2 py-1" aria-busy="true">
+                    {Array.from({ length: 4 }).map((_, i) => (
+                      <Skeleton key={i} height={34} className="w-full" />
+                    ))}
+                  </div>
                 ) : killFeed.length === 0 ? (
                   <p className="text-xs text-slate-600 text-center py-4">No feed events yet</p>
                 ) : (
@@ -881,12 +948,18 @@ export function LiveLeaderboardPage() {
               </div>
               <div className="p-4 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-bold rank-gold">#1 Chicken Dinner</span>
+                  <span className="inline-flex items-center gap-2 text-sm font-bold rank-gold">
+                    <Crown size={16} strokeWidth={2.5} />
+                    #1 Chicken Dinner
+                  </span>
                   <span className="text-sm font-bold text-gold-400">{formatCurrency(chickenDinnerPrize)}</span>
                 </div>
                 {tournament.mvp_prize > 0 && (
                   <div className="flex items-center justify-between border-t border-arena-border pt-3">
-                    <span className="text-xs text-cyan-400 font-semibold">MVP Prize</span>
+                    <span className="inline-flex items-center gap-2 text-xs text-cyan-400 font-semibold">
+                      <Star size={13} fill="currentColor" />
+                      MVP Prize
+                    </span>
                     <span className="text-sm font-bold text-cyan-400">
                       {formatCurrency(tournament.mvp_prize)}
                     </span>

@@ -7,6 +7,8 @@ import { Button } from '../../components/ui/Button';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { ImageUploadField } from '../../components/ui/ImageUploadField';
 import { Input, Select } from '../../components/ui/Input';
+import { OptimizedImage } from '../../components/ui/OptimizedImage';
+import { Skeleton, SkeletonText } from '../../components/ui/Skeleton';
 import { useNotification } from '../../context/NotificationContext';
 import { useSiteSettings } from '../../context/SiteSettingsContext';
 import {
@@ -315,18 +317,69 @@ export function PlayerTeamPage() {
       return;
     }
 
+    // Optimistic: add a pending invitation row immediately
+    const optimisticInviteId = `optimistic-${Date.now()}`;
+    const optimisticTimestamp = new Date().toISOString();
+    setData((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        teams: prev.teams.map((t) =>
+          t.id !== team.id ? t : {
+            ...t,
+            pending_invitations: [
+              ...t.pending_invitations,
+              {
+                id: optimisticInviteId,
+                team_id: team.id,
+                team_name: team.name,
+                team_tag: team.tag,
+                team_logo_url: team.logo_url,
+                invited_user_id: selectedCandidate?.id ?? optimisticInviteId,
+                invited_user_username: identifier,
+                invited_user_email: selectedCandidate?.email ?? '',
+                invited_user_avatar_url: selectedCandidate?.avatar_url ?? null,
+                invited_by_id: team.captain.id,
+                invited_by_username: team.captain.username,
+                in_game_name: inGameName,
+                message: null,
+                status: 'pending',
+                responded_at: null,
+                created_at: optimisticTimestamp,
+                updated_at: optimisticTimestamp,
+                optimistic: true,
+              },
+            ],
+          }
+        ),
+      };
+    });
+
     setAddingMemberTeamId(team.id);
+    updateMemberForm(team.id, { identifier: '', inGameName: '' });
+    setSelectedCandidate(team.id, null);
+    setTeamCandidates(team.id, []);
     try {
       const payload = await dashboardsApi.sendPlayerTeamInvite(team.id, {
         identifier,
         in_game_name: inGameName,
       });
-      updateMemberForm(team.id, { identifier: '', inGameName: '' });
-      setSelectedCandidate(team.id, null);
-      setTeamCandidates(team.id, []);
       notify('success', 'Invitation sent', payload.detail || 'Player can join after accepting your request.');
       await loadTeams();
     } catch (error) {
+      // Roll back optimistic invite row
+      setData((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          teams: prev.teams.map((t) =>
+            t.id !== team.id ? t : {
+              ...t,
+              pending_invitations: t.pending_invitations.filter((inv) => inv.id !== optimisticInviteId),
+            }
+          ),
+        };
+      });
       const message = error instanceof ApiError ? error.detail : 'Could not send invitation.';
       notify('warning', 'Invitation failed', message);
     } finally {
@@ -350,12 +403,24 @@ export function PlayerTeamPage() {
   };
 
   const handleRespondInvitation = async (invitationId: string, action: 'accept' | 'decline') => {
+    // Optimistic: remove invitation from list immediately
+    const snapshot = data;
+    setData((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        incoming_invitations: prev.incoming_invitations.filter((inv) => inv.id !== invitationId),
+      };
+    });
+
     setRespondingInvitationId(invitationId);
     try {
       const payload = await dashboardsApi.respondToPlayerTeamInvitation(invitationId, action);
       notify('success', action === 'accept' ? 'Invitation accepted' : 'Invitation declined', payload.detail);
       await loadTeams();
     } catch (error) {
+      // Roll back
+      setData(snapshot);
       const message = error instanceof ApiError ? error.detail : 'Could not update invitation.';
       notify('warning', 'Action failed', message);
     } finally {
@@ -382,6 +447,50 @@ export function PlayerTeamPage() {
     joinRequestId: string,
     action: 'accept' | 'reject'
   ) => {
+    // Optimistic: remove request from list; on accept also add member to roster with pending pill
+    const snapshot = data;
+    if (action === 'accept') {
+      setData((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          teams: prev.teams.map((t) => {
+            if (t.id !== teamId) return t;
+            const req = t.incoming_join_requests.find((r) => r.id === joinRequestId);
+            return {
+              ...t,
+              incoming_join_requests: t.incoming_join_requests.filter((r) => r.id !== joinRequestId),
+              member_count: t.member_count + 1,
+              members: [
+                ...t.members,
+                {
+                  id: `optimistic-${joinRequestId}`,
+                  username: req?.player_username ?? '...',
+                  avatar_url: req?.player_avatar_url ?? null,
+                  in_game_name: req?.in_game_name ?? '',
+                  is_captain: false,
+                  optimistic: true,
+                },
+              ],
+            };
+          }),
+        };
+      });
+    } else {
+      setData((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          teams: prev.teams.map((t) =>
+            t.id !== teamId ? t : {
+              ...t,
+              incoming_join_requests: t.incoming_join_requests.filter((r) => r.id !== joinRequestId),
+            }
+          ),
+        };
+      });
+    }
+
     setDecidingJoinRequestId(joinRequestId);
     try {
       const payload = await dashboardsApi.decideTeamJoinRequest(teamId, joinRequestId, { action });
@@ -392,6 +501,8 @@ export function PlayerTeamPage() {
       );
       await loadTeams();
     } catch (error) {
+      // Roll back
+      setData(snapshot);
       const message = error instanceof ApiError ? error.detail : 'Could not update join request.';
       notify('warning', 'Join request update failed', message);
     } finally {
@@ -576,8 +687,21 @@ export function PlayerTeamPage() {
 
         {loading ? (
           <Card>
-            <CardBody>
-              <p className="text-sm text-slate-500">Loading team data...</p>
+            <CardBody className="space-y-4" aria-busy="true">
+              <div className="flex items-center gap-3">
+                <Skeleton height={52} width={52} />
+                <div className="space-y-2 flex-1">
+                  <Skeleton height={20} width={180} />
+                  <Skeleton height={12} width={120} />
+                </div>
+                <Skeleton height={24} width={82} rounded="full" />
+              </div>
+              <SkeletonText lines={3} />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {Array.from({ length: 3 }).map((_, i) => (
+                  <Skeleton key={i} height={58} className="w-full" />
+                ))}
+              </div>
             </CardBody>
           </Card>
         ) : teams.length === 0 ? (
@@ -622,11 +746,15 @@ export function PlayerTeamPage() {
                     <div className="min-w-0 flex items-center gap-3">
                       <div className="w-12 h-12 rounded-xl border border-arena-border overflow-hidden bg-arena-surface flex-shrink-0">
                         {team.logo_url ? (
-                          <img
+                          <OptimizedImage
                             src={team.logo_url}
                             alt={`${team.name} logo`}
+                            width={48}
+                            height={48}
+                            pictureClassName="block w-full h-full"
                             className="w-full h-full object-cover"
                             loading="lazy"
+                            fit="cover"
                           />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center text-sm font-bold text-slate-400">
@@ -833,22 +961,28 @@ export function PlayerTeamPage() {
                         </p>
                       </div>
                       <div className="space-y-2">
-                        {team.pending_invitations.map((invitation) => (
-                          <div
-                            key={invitation.id}
-                            className="rounded-lg border border-arena-border/70 bg-arena-card px-3 py-2 flex items-center justify-between gap-2"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-sm text-white font-semibold truncate">
-                                {invitation.invited_user_username}
-                              </p>
-                              <p className="text-2xs text-slate-500 truncate">
-                                {invitation.invited_user_email} • IGN: {invitation.in_game_name}
-                              </p>
+                        {team.pending_invitations.map((invitation) => {
+                          const isOptimistic = 'optimistic' in invitation && invitation.optimistic;
+                          return (
+                            <div
+                              key={invitation.id}
+                              className={`rounded-lg border bg-arena-card px-3 py-2 flex items-center justify-between gap-2 transition-opacity ${isOptimistic ? 'border-cyan-500/30 opacity-70' : 'border-arena-border/70'}`}
+                            >
+                              <div className="min-w-0">
+                                <p className="text-sm text-white font-semibold truncate">
+                                  {invitation.invited_user_username}
+                                </p>
+                                <p className="text-2xs text-slate-500 truncate">
+                                  {invitation.invited_user_email} • IGN: {invitation.in_game_name}
+                                </p>
+                              </div>
+                              {isOptimistic
+                                ? <Badge variant="cyan" size="sm">Sending…</Badge>
+                                : <Badge variant="warning" size="sm">Pending</Badge>
+                              }
                             </div>
-                            <Badge variant="warning" size="sm">Pending</Badge>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -972,36 +1106,47 @@ export function PlayerTeamPage() {
                         ? `Need ${team.min_members_required - team.member_count} more player(s) to reach minimum roster.`
                         : 'Minimum roster requirement met.'}
                     </p>
-                    {team.members.map((member) => (
-                      <div key={member.id} className="flex items-center gap-3 rounded-lg border border-arena-border bg-arena-surface px-3 py-2">
-                        <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-slate-700 to-slate-800 flex items-center justify-center text-xs font-bold text-slate-300">
-                          {member.username[0]?.toUpperCase()}
+                    {team.members.map((member) => {
+                      const isOptimistic = 'optimistic' in member && member.optimistic;
+                      return (
+                        <div
+                          key={member.id}
+                          className={`flex items-center gap-3 rounded-lg border bg-arena-surface px-3 py-2 transition-opacity ${isOptimistic ? 'border-cyan-500/30 opacity-70' : 'border-arena-border'}`}
+                        >
+                          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-slate-700 to-slate-800 flex items-center justify-center text-xs font-bold text-slate-300">
+                            {member.username[0]?.toUpperCase()}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-sm font-semibold text-white truncate">{member.username}</p>
+                            <p className="text-2xs text-slate-500 truncate">IGN: {member.in_game_name}</p>
+                          </div>
+                          {isOptimistic && (
+                            <span className="text-2xs px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/20 shrink-0">
+                              Joining…
+                            </span>
+                          )}
+                          {member.is_captain && !isOptimistic && (
+                            <span className="inline-flex items-center gap-1 text-xs text-gold-400 font-semibold">
+                              <Crown size={12} />
+                              Captain
+                            </span>
+                          )}
+                          {team.is_captain && !member.is_captain && !isOptimistic && (
+                            <Button
+                              variant="danger"
+                              size="xs"
+                              icon={<UserMinus size={12} />}
+                              loading={removingMemberKey === `${team.id}:${member.id}`}
+                              onClick={() => {
+                                void handleRemoveMember(team, member.id, member.username);
+                              }}
+                            >
+                              Remove
+                            </Button>
+                          )}
                         </div>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">{member.username}</p>
-                          <p className="text-2xs text-slate-500 truncate">IGN: {member.in_game_name}</p>
-                        </div>
-                        {member.is_captain && (
-                          <span className="inline-flex items-center gap-1 text-xs text-gold-400 font-semibold">
-                            <Crown size={12} />
-                            Captain
-                          </span>
-                        )}
-                        {team.is_captain && !member.is_captain && (
-                          <Button
-                            variant="danger"
-                            size="xs"
-                            icon={<UserMinus size={12} />}
-                            loading={removingMemberKey === `${team.id}:${member.id}`}
-                            onClick={() => {
-                              void handleRemoveMember(team, member.id, member.username);
-                            }}
-                          >
-                            Remove
-                          </Button>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
 
                   {!team.is_captain && (

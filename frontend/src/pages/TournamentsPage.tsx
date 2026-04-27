@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Search, SlidersHorizontal, X } from 'lucide-react';
 import { PageShell } from '../components/layout/PageShell';
 import { TournamentCard } from '../components/tournament/TournamentCard';
+import { SkeletonTournamentCard } from '../components/ui/Skeleton';
 import { tournamentsApi } from '../lib/api';
 import type { GameType, Tournament, TournamentStatus } from '../types/database';
 
@@ -154,8 +155,8 @@ export function TournamentsPage() {
         </div>
 
         {loading ? (
-          <div className="arena-card text-center py-24">
-            <h3 className="font-display text-xl font-bold text-slate-500 mb-2">Loading tournaments...</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {Array.from({ length: 6 }).map((_, i) => <SkeletonTournamentCard key={i} />)}
           </div>
         ) : filtered.length === 0 ? (
           <div className="arena-card text-center py-24">

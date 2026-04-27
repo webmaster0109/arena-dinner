@@ -4,6 +4,7 @@ import { PageShell } from '../../components/layout/PageShell';
 import { Button } from '../../components/ui/Button';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Input, Select } from '../../components/ui/Input';
+import { SkeletonTableRows } from '../../components/ui/Skeleton';
 import { useNotification } from '../../context/NotificationContext';
 import { ApiError, dashboardsApi, type AdminUserSummary, type AdminUserRecord } from '../../lib/api';
 import { formatCurrency } from '../../lib/utils';
@@ -135,12 +136,19 @@ export function AdminUsersPage() {
           </CardHeader>
           <CardBody className="p-0">
             {loading ? (
-              <div className="px-5 py-8 text-sm text-slate-500">Loading users...</div>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <tbody>
+                    <SkeletonTableRows rows={6} cols={6} />
+                  </tbody>
+                </table>
+              </div>
             ) : users.length === 0 ? (
               <div className="px-5 py-8 text-sm text-slate-500">No users found.</div>
             ) : (
-              <table className="w-full">
-                <thead>
+              <div className="arena-table-wrap">
+                <table className="w-full">
+                  <thead>
                   <tr className="border-b border-arena-border">
                     <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">User</th>
                     <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Role</th>
@@ -193,8 +201,9 @@ export function AdminUsersPage() {
                       <td className="px-5 py-3 text-right text-sm text-slate-500">{formatDateTime(user.created_at)}</td>
                     </tr>
                   ))}
-                </tbody>
-              </table>
+                  </tbody>
+                </table>
+              </div>
             )}
           </CardBody>
         </Card>
