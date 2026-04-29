@@ -98,6 +98,13 @@ export interface RegisterPayload {
   referral_code?: string;
 }
 
+export interface GoogleAuthPayload {
+  credential: string;
+  role?: 'player' | 'organizer';
+  username?: string;
+  referral_code?: string;
+}
+
 export interface ProfileUpdatePayload {
   username?: string;
   display_name?: string | null;
@@ -626,6 +633,35 @@ export interface AdminDashboardData {
   }>;
   pending_actions: Array<unknown>;
   system_status: Array<{ label: string; status: string }>;
+}
+
+export interface AdminObservabilitySnapshot {
+  counters: Record<string, number>;
+  gauges: Record<string, number>;
+  slow_endpoints: Array<{
+    ts: string;
+    endpoint: string;
+    status_code: number;
+    response_time_ms: number;
+    db_query_count: number;
+  }>;
+  recent_events: Array<Record<string, unknown>>;
+  leaderboard_rebuild_times: Array<{
+    ts: string;
+    tournament_id: string | null;
+    duration_ms: number;
+  }>;
+  celery_queue_length: Record<string, number>;
+  redis_memory: {
+    used_memory: number;
+    used_memory_human: string;
+    maxmemory_human: string;
+    mem_fragmentation_ratio: number;
+  };
+  postgres_slow_queries: {
+    count: number;
+    samples: Array<{ query: string; age_seconds: number }>;
+  };
 }
 
 export interface AdminTenantRecord {
@@ -1220,6 +1256,23 @@ export const authApi = {
     return data;
   },
 
+  async googleAuth(payload: GoogleAuthPayload) {
+    const data = await apiRequest<LoginResponse>(
+      '/auth/google/',
+      {
+        method: 'POST',
+        headers: {
+          'X-Device-ID': getDeviceId(),
+        },
+        body: JSON.stringify(payload),
+      },
+      false
+    );
+
+    setTokens({ access: data.access, refresh: data.refresh });
+    return { user: data.user, profile: data.profile } satisfies AuthPayload;
+  },
+
   requestRegisterOtp(payload: RegisterPayload) {
     return apiRequest<OtpRequestResponse>(
       '/auth/register/request-otp/',
@@ -1627,6 +1680,9 @@ export const dashboardsApi = {
   },
   admin() {
     return apiRequest<AdminDashboardData>('/dashboards/admin/');
+  },
+  adminObservability() {
+    return apiRequest<AdminObservabilitySnapshot>('/dashboards/admin/observability/');
   },
   async adminTournaments(params?: { search?: string; status?: string; game?: string }) {
     const query = new URLSearchParams();

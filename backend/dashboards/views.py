@@ -2,6 +2,7 @@ import logging
 import re
 from datetime import timedelta
 from urllib.parse import urlparse, urlunparse
+from django.contrib.postgres.search import SearchQuery, SearchRank, TrigramSimilarity
 from django.db import IntegrityError, transaction as db_transaction
 from django.db.models import Count, Exists, ExpressionWrapper, F, FloatField, OuterRef, Q, Sum
 from django.conf import settings
@@ -22,6 +23,8 @@ from config.email_events import (
     send_refund_initiated_email,
     send_tournament_registration_confirmed_email,
 )
+from config.observability import get_observability_snapshot, incr_counter, observe_event
+from config.rate_limits import hit_rate_limit, reject_response_for_rule
 from payments.invoicing import calculate_payment_pricing, generate_and_send_invoice_for_transaction
 from payments.services import (
     CashfreePayoutError,
@@ -45,6 +48,11 @@ from tournaments.models import (
 )
 from tournaments.serializers import TournamentSerializer, WithdrawalRequestSerializer
 from .models import CaptaincyRequest, PlatformSetting
+from .read_models import (
+    get_admin_finance_snapshot_response,
+    get_organizer_dashboard_snapshot_response,
+    get_player_dashboard_snapshot_response,
+)
 
 TEAM_MIN_MEMBERS = 2
 TEAM_MAX_MEMBERS = 5
@@ -413,10 +421,7 @@ def _validate_registration_preconditions(*, user: User, tournament: Tournament, 
     if Registration.objects.filter(tournament=tournament, team=captain_team).exists():
         raise serializers.ValidationError("Your team is already registered in this tournament.")
 
-    occupied_slots = Registration.objects.filter(tournament=tournament).exclude(
-        approval_status=Registration.ApprovalStatus.REJECTED
-    ).count()
-    if occupied_slots >= tournament.total_slots:
+    if int(tournament.filled_slots or 0) >= int(tournament.total_slots or 0):
         raise serializers.ValidationError("Tournament slots are full.")
 
 
@@ -440,80 +445,8 @@ class PlayerDashboardView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request):
-        user = request.user
-
-        team_ids = get_user_team_ids(user)
-
-        active_registrations = Registration.objects.filter(
-            team_id__in=team_ids,
-            tournament__status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING],
-        ).count()
-
-        team_members_count = TeamMember.objects.filter(team_id__in=team_ids).count()
-
-        total_earnings = (
-            Transaction.objects.filter(user=user, type=Transaction.Type.PRIZE_PAYOUT)
-            .aggregate(total=Sum("amount"))
-            .get("total")
-            or 0
-        )
-
-        active_tournaments_qs = (
-            Tournament.objects.filter(
-                status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]
-            )
-            .select_related("organizer", "tenant")
-            .order_by("-created_at")[:6]
-        )
-        active_tournaments = TournamentSerializer(active_tournaments_qs, many=True).data
-
-        upcoming_obj = (
-            Tournament.objects.filter(status=Tournament.Status.ONGOING)
-            .select_related("organizer")
-            .first()
-        )
-        if upcoming_obj is None:
-            upcoming_obj = (
-                Tournament.objects.filter(status=Tournament.Status.OPEN)
-                .select_related("organizer")
-                .first()
-            )
-
-        upcoming_tournament = (
-            TournamentSerializer(upcoming_obj).data if upcoming_obj is not None else None
-        )
-
-        schedule_qs = Tournament.objects.exclude(start_date=None).order_by("start_date")[:3]
-        schedule = TournamentSerializer(schedule_qs, many=True).data
-
-        first_team = Team.objects.filter(id__in=team_ids).first()
-        roster = []
-        if first_team:
-            roster = [
-                {
-                    "id": str(member.user_id),
-                    "username": member.user.username,
-                    "is_captain": member.user_id == first_team.captain_id,
-                }
-                for member in TeamMember.objects.filter(team=first_team).select_related("user")
-            ]
-
-        return Response(
-            {
-                "stats": {
-                    "active_registrations": active_registrations,
-                    "team_members": team_members_count,
-                    "wallet_balance": int(user.wallet_balance or 0),
-                    "deposit_balance": int(user.deposit_balance or 0),
-                    "winning_balance": int(user.winning_balance or 0),
-                    "total_earnings": total_earnings,
-                },
-                "active_tournaments": active_tournaments,
-                "upcoming_tournament": upcoming_tournament,
-                "schedule": schedule,
-                "team_roster": roster,
-            }
-        )
+        payload = get_player_dashboard_snapshot_response(request.user.id)
+        return Response(payload)
 
 
 class PlayerTournamentsView(APIView):
@@ -585,6 +518,8 @@ class PlayerTournamentRegistrationView(APIView):
         payment_status = Registration.PaymentStatus.PAID
         payment_tx: Transaction | None = None
         payment_reference: str | None = None
+        organizer_wallet_before: int | None = None
+        organizer_wallet_after: int | None = None
         pricing = calculate_payment_pricing(int(tournament.entry_fee or 0))
 
         if tournament.entry_fee <= 0:
@@ -603,8 +538,13 @@ class PlayerTournamentRegistrationView(APIView):
             with db_transaction.atomic():
                 payer = User.objects.select_for_update().get(id=user.id)
                 organizer = User.objects.select_for_update().get(id=tournament.organizer_id)
+                # Lock the tournament row so concurrent registrations serialize here.
+                locked_tournament = Tournament.objects.select_for_update().get(id=tournament.id)
+                current_filled_slots = int(locked_tournament.filled_slots or 0)
+                if current_filled_slots >= int(locked_tournament.total_slots or 0):
+                    return Response({"detail": "Tournament slots are full."}, status=status.HTTP_400_BAD_REQUEST)
 
-                if tournament.entry_fee > 0 and payment_method == "wallet":
+                if locked_tournament.entry_fee > 0 and payment_method == "wallet":
                     try:
                         wallet_before, wallet_after = _wallet_debit(payer, amount=pricing.total_amount)
                     except serializers.ValidationError as exc:
@@ -690,6 +630,14 @@ class PlayerTournamentRegistrationView(APIView):
                             None,
                         )
                         if successful is None:
+                            incr_counter("failed_payments_total", 1)
+                            observe_event(
+                                "payment_verification_failed",
+                                reason="cashfree_payment_not_captured",
+                                tournament_id=str(tournament.id),
+                                transaction_id=str(payment_tx.id),
+                                payment_order_id=order_id,
+                            )
                             payment_tx.status = Transaction.Status.FAILED
                             payment_tx.metadata = _tx_metadata(
                                 metadata,
@@ -709,6 +657,14 @@ class PlayerTournamentRegistrationView(APIView):
                         expected_total = int(metadata.get("total_amount") or payment_tx.amount or pricing.total_amount)
 
                         if int(round(paid_amount)) != int(expected_total):
+                            incr_counter("failed_payments_total", 1)
+                            observe_event(
+                                "payment_verification_failed",
+                                reason="cashfree_amount_mismatch",
+                                tournament_id=str(tournament.id),
+                                transaction_id=str(payment_tx.id),
+                                payment_order_id=order_id,
+                            )
                             payment_tx.status = Transaction.Status.FAILED
                             payment_tx.metadata = _tx_metadata(
                                 metadata,
@@ -764,20 +720,22 @@ class PlayerTournamentRegistrationView(APIView):
                     payment_reference = payment_id or order_id
 
                 registration = Registration.objects.create(
-                    tournament=tournament,
+                    tournament=locked_tournament,
                     team=captain_team,
-                    slot_number=Registration.objects.filter(tournament=tournament).count() + 1,
+                    slot_number=current_filled_slots + 1,
                     payment_status=payment_status,
                     approval_status=approval_status,
                 )
-                captain_team.tournament = tournament
+                captain_team.tournament = locked_tournament
                 captain_team.save(update_fields=["tournament"])
 
-                if tournament.entry_fee > 0:
-                    org_before, org_after = _wallet_credit(organizer, amount=tournament.entry_fee)
+                if locked_tournament.entry_fee > 0:
+                    org_before, org_after = _wallet_credit(organizer, amount=locked_tournament.entry_fee)
+                    organizer_wallet_before = int(org_before)
+                    organizer_wallet_after = int(org_after)
                     Transaction.objects.create(
                         user=organizer,
-                        tournament=tournament,
+                        tournament=locked_tournament,
                         type=Transaction.Type.TOURNAMENT_COLLECTION,
                         status=Transaction.Status.SUCCESS,
                         amount=tournament.entry_fee,
@@ -803,12 +761,11 @@ class PlayerTournamentRegistrationView(APIView):
                     )
                     payment_tx.save(update_fields=["metadata"])
 
-                occupied_slots = Registration.objects.filter(tournament=tournament).exclude(
-                    approval_status=Registration.ApprovalStatus.REJECTED
-                ).count()
-                if tournament.filled_slots != occupied_slots:
-                    tournament.filled_slots = occupied_slots
-                    tournament.save(update_fields=["filled_slots", "updated_at"])
+                Tournament.objects.filter(id=locked_tournament.id).update(
+                    filled_slots=F("filled_slots") + 1
+                )
+                locked_tournament.refresh_from_db(fields=["filled_slots", "updated_at"])
+                tournament = locked_tournament
         except serializers.ValidationError as exc:
             return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -844,6 +801,22 @@ class PlayerTournamentRegistrationView(APIView):
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Failed to generate/send invoice for transaction %s: %s", payment_tx.id, exc)
 
+        payment_metadata = dict(payment_tx.metadata or {}) if payment_tx is not None else {}
+        observe_event(
+            "tournament_registration_confirmed",
+            user_id=str(user.id),
+            tournament_id=str(tournament.id),
+            registration_id=str(registration.id),
+            transaction_id=str(payment_tx.id) if payment_tx else None,
+            payment_order_id=payment_metadata.get("cashfree_order_id") if payment_tx else None,
+            payment_reference=payment_reference,
+            payment_method=payment_method,
+            wallet_before=payment_metadata.get("wallet_before"),
+            wallet_after=payment_metadata.get("wallet_after"),
+            organizer_wallet_before=organizer_wallet_before,
+            organizer_wallet_after=organizer_wallet_after,
+        )
+
         return Response(
             {
                 "detail": "Tournament registration confirmed.",
@@ -869,6 +842,10 @@ class PlayerTournamentPaymentOrderView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
 
     def post(self, request, tournament_id):
+        allowed, retry_after = hit_rate_limit("payment_create", str(request.user.id))
+        if not allowed:
+            return reject_response_for_rule("payment_create", retry_after)
+
         user = request.user
         tournament = Tournament.objects.filter(id=tournament_id).first()
         if tournament is None:
@@ -938,6 +915,14 @@ class PlayerTournamentPaymentOrderView(APIView):
             pending_tx.status = Transaction.Status.FAILED
             pending_tx.metadata = _tx_metadata(pending_tx.metadata, {"failure_reason": str(exc)})
             pending_tx.save(update_fields=["status", "metadata"])
+            incr_counter("failed_payments_total", 1)
+            observe_event(
+                "payment_order_create_failed",
+                user_id=str(user.id),
+                tournament_id=str(tournament.id),
+                transaction_id=str(pending_tx.id),
+                failure_reason=str(exc),
+            )
             return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 
         pending_tx.external_reference = order.order_id
@@ -953,6 +938,14 @@ class PlayerTournamentPaymentOrderView(APIView):
             },
         )
         pending_tx.save(update_fields=["external_reference", "metadata"])
+        observe_event(
+            "payment_order_created",
+            user_id=str(user.id),
+            tournament_id=str(tournament.id),
+            transaction_id=str(pending_tx.id),
+            payment_order_id=order.order_id,
+            status="pending",
+        )
 
         return Response(
             {
@@ -1008,6 +1001,15 @@ class PlayerTournamentPaymentFailView(APIView):
         payment_tx.status = Transaction.Status.FAILED
         payment_tx.metadata = _tx_metadata(payment_tx.metadata, {"failure_reason": reason})
         payment_tx.save(update_fields=["status", "metadata"])
+        incr_counter("failed_payments_total", 1)
+        observe_event(
+            "payment_marked_failed",
+            user_id=str(request.user.id),
+            tournament_id=str(tournament_id),
+            transaction_id=str(payment_tx.id),
+            payment_order_id=(payment_tx.metadata or {}).get("cashfree_order_id"),
+            failure_reason=reason,
+        )
         return Response({"ok": True, "updated": True})
 
 
@@ -1444,14 +1446,30 @@ class PlayerTeamSearchView(APIView):
         user = request.user
         query = str(request.query_params.get("q", "")).strip()
 
-        teams_qs = Team.objects.select_related("captain", "tournament").prefetch_related(*TEAM_PREFETCH_FIELDS).all()
+        teams_qs = (
+            Team.objects.select_related("captain", "tournament")
+            .prefetch_related(*TEAM_PREFETCH_FIELDS)
+            .annotate(member_count=Count("members", distinct=True))
+        )
         if query:
-            teams_qs = teams_qs.filter(
-                Q(name__icontains=query)
-                | Q(tag__icontains=query)
-                | Q(captain__username__icontains=query)
+            search_query = SearchQuery(query, search_type="plain", config="simple")
+            teams_qs = (
+                teams_qs.annotate(
+                    rank=SearchRank("search_vector", search_query),
+                    similarity=TrigramSimilarity("name", query),
+                )
+                .filter(
+                    Q(rank__gt=0)
+                    | Q(similarity__gt=0.2)
+                    | Q(name__icontains=query)
+                    | Q(tag__icontains=query)
+                    | Q(captain__username__icontains=query)
+                )
+                .order_by("-rank", "-similarity", "name")
             )
-        teams = list(teams_qs.order_by("name")[:120])
+        else:
+            teams_qs = teams_qs.order_by("name")
+        teams = list(teams_qs[:120])
 
         is_already_in_team = Team.objects.filter(captain=user).exists() or TeamMember.objects.filter(user=user).exists()
         player_can_join_team = user.role == User.Role.PLAYER and not is_already_in_team
@@ -1462,7 +1480,8 @@ class PlayerTeamSearchView(APIView):
             ).values_list("team_id", flat=True)
         )
 
-        join_requests = TeamJoinRequest.objects.filter(player=user, team_id__in=[team.id for team in teams]).order_by("-created_at")
+        team_ids = [team.id for team in teams]
+        join_requests = TeamJoinRequest.objects.filter(player=user, team_id__in=team_ids).order_by("-created_at")
         latest_by_team: dict[str, TeamJoinRequest] = {}
         for join_request in join_requests:
             key = str(join_request.team_id)
@@ -1471,7 +1490,7 @@ class PlayerTeamSearchView(APIView):
 
         results = []
         for team in teams:
-            member_count = TeamMember.objects.filter(team=team).count()
+            member_count = team.member_count  # annotated above — no extra query
             open_slots = max(0, TEAM_MAX_MEMBERS - member_count)
             latest_request = latest_by_team.get(str(team.id))
             has_pending_request = latest_request is not None and latest_request.status == TeamJoinRequest.Status.PENDING
@@ -2275,9 +2294,9 @@ class WalletTopupCreateOrderView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        payment_gate_error = _payment_phone_gate_payload(request.user)
-        if payment_gate_error:
-            return Response(payment_gate_error, status=status.HTTP_412_PRECONDITION_FAILED)
+        allowed, retry_after = hit_rate_limit("payment_create", str(request.user.id))
+        if not allowed:
+            return reject_response_for_rule("payment_create", retry_after)
 
         amount_raw = request.data.get("amount")
         try:
@@ -2347,6 +2366,13 @@ class WalletTopupCreateOrderView(APIView):
             tx.status = Transaction.Status.FAILED
             tx.metadata = _tx_metadata(tx.metadata, {"failure_reason": str(exc)})
             tx.save(update_fields=["status", "metadata"])
+            incr_counter("failed_payments_total", 1)
+            observe_event(
+                "wallet_topup_order_create_failed",
+                user_id=str(request.user.id),
+                transaction_id=str(tx.id),
+                failure_reason=str(exc),
+            )
             return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 
         tx.external_reference = order.order_id
@@ -2362,6 +2388,13 @@ class WalletTopupCreateOrderView(APIView):
             },
         )
         tx.save(update_fields=["external_reference", "metadata"])
+        observe_event(
+            "wallet_topup_order_created",
+            user_id=str(request.user.id),
+            transaction_id=str(tx.id),
+            payment_order_id=order.order_id,
+            status="pending",
+        )
 
         return Response(
             {
@@ -2498,6 +2531,19 @@ class WalletTopupVerifyView(APIView):
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Failed to generate/send wallet top-up invoice for %s: %s", tx.id, exc)
 
+        tx_metadata = dict(tx.metadata or {}) if tx is not None else {}
+        observe_event(
+            "wallet_topup_verified",
+            user_id=str(request.user.id),
+            transaction_id=str(tx.id) if tx else tx_id,
+            payment_order_id=tx_metadata.get("cashfree_order_id"),
+            payment_reference=tx.external_reference if tx is not None else None,
+            wallet_before=tx_metadata.get("wallet_before"),
+            wallet_after=tx_metadata.get("wallet_after"),
+            already_verified=already_verified,
+            status=str(tx.status) if tx is not None else None,
+        )
+
         return Response(
             {
                 "detail": detail,
@@ -2533,6 +2579,14 @@ class WalletTopupMarkFailedView(APIView):
             tx.status = Transaction.Status.FAILED
             tx.metadata = _tx_metadata(tx.metadata, {"failure_reason": reason})
             tx.save(update_fields=["status", "metadata"])
+            incr_counter("failed_payments_total", 1)
+            observe_event(
+                "wallet_topup_marked_failed",
+                user_id=str(request.user.id),
+                transaction_id=str(tx.id),
+                payment_order_id=(tx.metadata or {}).get("cashfree_order_id"),
+                failure_reason=reason,
+            )
 
         return Response({"ok": True, "updated": True})
 
@@ -2584,6 +2638,10 @@ class PlayerWithdrawalRequestView(APIView):
         )
 
     def post(self, request):
+        allowed, retry_after = hit_rate_limit("withdrawal_request", str(request.user.id))
+        if not allowed:
+            return reject_response_for_rule("withdrawal_request", retry_after)
+
         from kyc.models import KYCProfile, PhoneVerification
 
         setting = PlatformSetting.singleton()
@@ -2906,7 +2964,7 @@ class AdminWithdrawalActionView(APIView):
                     user=player,
                     type=Transaction.Type.WITHDRAWAL,
                     status=Transaction.Status.PENDING,
-                    metadata__withdrawal_request_id=str(withdrawal.id),
+                    metadata__contains={"withdrawal_request_id": str(withdrawal.id)},
                 )
                 .order_by("-created_at")
                 .first()
@@ -3300,58 +3358,59 @@ class OrganizerDashboardView(APIView):
         elif owned_tenants_qs.exists():
             active_tenant = owned_tenants_qs.first()
 
-        tournaments_qs = Tournament.objects.filter(organizer=user)
-        if active_tenant is not None:
-            tournaments_qs = tournaments_qs.filter(tenant=active_tenant)
-
-        # Single aggregation query — replaces Python loop over all tournaments
-        agg = tournaments_qs.aggregate(
-            entries_collected=Sum(
-                ExpressionWrapper(
-                    F("filled_slots") * F("entry_fee"),
-                    output_field=FloatField(),
-                )
-            ),
-            prizes_distributed=Sum(
-                "prize_pool",
-                filter=Q(status=Tournament.Status.COMPLETED),
-            ),
-            active_count=Count(
-                "id",
-                filter=Q(status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]),
-            ),
-        )
-        entries_collected = int(agg["entries_collected"] or 0)
-        prizes_distributed = int(agg["prizes_distributed"] or 0)
-        active_count = agg["active_count"] or 0
-
-        recent_regs = Registration.objects.filter(tournament__organizer=user)
-        if active_tenant is not None:
-            recent_regs = recent_regs.filter(tournament__tenant=active_tenant)
-        recent_regs = recent_regs.select_related("team", "tournament").order_by("-registered_at")[:5]
-
-        recent_registrations = [
-            {
-                "team": reg.team.name,
-                "tournament": reg.tournament.title,
-                "time": reg.registered_at,
+        if selected_tenant_id:
+            tournaments_qs = Tournament.objects.filter(organizer=user, tenant=active_tenant)
+            agg = tournaments_qs.aggregate(
+                entries_collected=Sum(
+                    ExpressionWrapper(
+                        F("filled_slots") * F("entry_fee"),
+                        output_field=FloatField(),
+                    )
+                ),
+                prizes_distributed=Sum(
+                    "prize_pool",
+                    filter=Q(status=Tournament.Status.COMPLETED),
+                ),
+                active_count=Count(
+                    "id",
+                    filter=Q(status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING]),
+                ),
+            )
+            stats_payload = {
+                "total_entries_collected": int(agg["entries_collected"] or 0),
+                "prizes_distributed": int(agg["prizes_distributed"] or 0),
+                "active_tournaments": int(agg["active_count"] or 0),
             }
-            for reg in recent_regs
-        ]
+            stats_payload["net_revenue"] = stats_payload["total_entries_collected"] - stats_payload["prizes_distributed"]
+
+            recent_regs = (
+                Registration.objects.filter(tournament__organizer=user, tournament__tenant=active_tenant)
+                .select_related("team", "tournament")
+                .order_by("-registered_at")[:5]
+            )
+            recent_registrations = [
+                {
+                    "team": reg.team.name,
+                    "tournament": reg.tournament.title,
+                    "time": reg.registered_at,
+                }
+                for reg in recent_regs
+            ]
+            tournaments_payload = TournamentSerializer(tournaments_qs[:10], many=True).data
+        else:
+            snapshot_payload = get_organizer_dashboard_snapshot_response(user.id)
+            stats_payload = snapshot_payload["stats"]
+            recent_registrations = snapshot_payload["recent_registrations"]
+            tournaments_payload = snapshot_payload["tournaments"]
 
         return Response(
             {
-                "stats": {
-                    "total_entries_collected": entries_collected,
-                    "prizes_distributed": prizes_distributed,
-                    "net_revenue": entries_collected - prizes_distributed,
-                    "active_tournaments": active_count,
-                },
+                "stats": stats_payload,
                 "tenant_context": {
                     "active_tenant": OrganizerTenantSerializer(active_tenant).data if active_tenant else None,
                     "tenants": OrganizerTenantSerializer(owned_tenants_qs, many=True).data,
                 },
-                "tournaments": TournamentSerializer(tournaments_qs[:10], many=True).data,
+                "tournaments": tournaments_payload,
                 "recent_registrations": recent_registrations,
             }
         )
@@ -3941,12 +4000,38 @@ class AdminFinanceOverviewView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsAdminRole]
 
     def get(self, request):
-        transaction_qs = Transaction.objects.select_related("user", "tournament").order_by("-created_at")
         status_filter = str(request.query_params.get("status") or "").strip().lower()
         type_filter = str(request.query_params.get("type") or "").strip().lower()
         query = str(request.query_params.get("q") or "").strip()
         date_from = str(request.query_params.get("date_from") or "").strip()
         date_to = str(request.query_params.get("date_to") or "").strip()
+
+        has_custom_filters = bool(
+            query
+            or date_from
+            or date_to
+            or (status_filter and status_filter != "all")
+            or (type_filter and type_filter != "all")
+        )
+
+        if not has_custom_filters:
+            snapshot_payload = get_admin_finance_snapshot_response()
+            return Response(
+                {
+                    "summary": snapshot_payload["summary"],
+                    "daily": snapshot_payload.get("daily") or [],
+                    "applied_filters": {
+                        "status": status_filter or "all",
+                        "type": type_filter or "all",
+                        "q": query,
+                        "date_from": date_from or None,
+                        "date_to": date_to or None,
+                    },
+                    "transactions": snapshot_payload["transactions"],
+                }
+            )
+
+        transaction_qs = Transaction.objects.select_related("user", "tournament").order_by("-created_at")
 
         if status_filter and status_filter != "all":
             transaction_qs = transaction_qs.filter(status=status_filter)
@@ -3987,6 +4072,10 @@ class AdminFinanceOverviewView(APIView):
                 settled_qs.filter(type=Transaction.Type.PRIZE_PAYOUT).aggregate(total=Sum("amount")).get("total")
                 or 0
             ),
+            "withdrawals": (
+                settled_qs.filter(type=Transaction.Type.WITHDRAWAL).aggregate(total=Sum("amount")).get("total")
+                or 0
+            ),
             "refunds": (
                 settled_qs.filter(type=Transaction.Type.REFUND).aggregate(total=Sum("amount")).get("total") or 0
             ),
@@ -4015,6 +4104,7 @@ class AdminFinanceOverviewView(APIView):
         return Response(
             {
                 "summary": summary,
+                "daily": [],
                 "applied_filters": {
                     "status": status_filter or "all",
                     "type": type_filter or "all",
@@ -4025,6 +4115,13 @@ class AdminFinanceOverviewView(APIView):
                 "transactions": AdminFinanceTransactionSerializer(transaction_qs[:120], many=True).data,
             }
         )
+
+
+class AdminObservabilityView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, _request):
+        return Response(get_observability_snapshot())
 
 
 class AdminFinanceTransactionReconcileView(APIView):

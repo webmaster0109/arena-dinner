@@ -18,7 +18,6 @@ from .models import PlatformSetting
 from .views import (
     _cashfree_url_bundle,
     _normalize_indian_phone,
-    _payment_phone_gate_payload,
     _tx_metadata,
 )
 
@@ -128,10 +127,6 @@ def _authenticate_request(request):
 
 
 def _prepare_wallet_topup_order(user, amount_raw):
-    payment_gate_error = _payment_phone_gate_payload(user)
-    if payment_gate_error:
-        raise AsyncEndpointError(payment_gate_error, 412)
-
     try:
         amount = int(amount_raw)
     except (TypeError, ValueError) as exc:

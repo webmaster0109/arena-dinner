@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { authApi, hasStoredSession, type AuthPayload } from '../lib/api';
+import { authApi, hasStoredSession, type AuthPayload, type GoogleAuthPayload } from '../lib/api';
 import type { Profile } from '../types/database';
 
 interface SessionUser {
@@ -12,6 +12,7 @@ interface AuthContextValue {
   profile: Profile | null;
   loading: boolean;
   signIn: (email: string, password: string) => Promise<AuthPayload>;
+  signInWithGoogle: (payload: GoogleAuthPayload) => Promise<AuthPayload>;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
 }
@@ -72,6 +73,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return session;
   };
 
+  const signInWithGoogle = async (payload: GoogleAuthPayload) => {
+    const session = await authApi.googleAuth(payload);
+    applySession(session);
+    return session;
+  };
+
   const signOut = async () => {
     await authApi.logout();
     setUser(null);
@@ -79,7 +86,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, profile, loading, signIn, signOut, refreshProfile }}>
+    <AuthContext.Provider value={{ user, profile, loading, signIn, signInWithGoogle, signOut, refreshProfile }}>
       {children}
     </AuthContext.Provider>
   );

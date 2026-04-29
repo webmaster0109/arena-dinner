@@ -8,6 +8,7 @@ from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.tokens import AccessToken
 
 from accounts.models import User
+from config.observability import add_gauge, observe_event
 
 
 class SupportTicketConsumer(AsyncJsonWebsocketConsumer):
@@ -29,6 +30,16 @@ class SupportTicketConsumer(AsyncJsonWebsocketConsumer):
             await self.channel_layer.group_add("support_admin", self.channel_name)
 
         await self.accept()
+        add_gauge("ws_connections_total", 1)
+        add_gauge("ws_connections_support", 1)
+        if user.role == User.Role.ADMIN:
+            add_gauge("ws_connections_support_admin", 1)
+        observe_event(
+            "websocket_connected",
+            channel="support",
+            user_id=str(user.id),
+            user_role=user.role,
+        )
 
     async def disconnect(self, close_code):
         _ = close_code
@@ -36,6 +47,16 @@ class SupportTicketConsumer(AsyncJsonWebsocketConsumer):
             await self.channel_layer.group_discard(self.user_group, self.channel_name)
         if getattr(self, "user", None) and self.user.role == User.Role.ADMIN:
             await self.channel_layer.group_discard("support_admin", self.channel_name)
+        add_gauge("ws_connections_total", -1)
+        add_gauge("ws_connections_support", -1)
+        if getattr(self, "user", None) and self.user.role == User.Role.ADMIN:
+            add_gauge("ws_connections_support_admin", -1)
+        observe_event(
+            "websocket_disconnected",
+            channel="support",
+            user_id=str(getattr(getattr(self, "user", None), "id", "") or ""),
+            close_code=int(close_code or 0),
+        )
 
     async def receive_json(self, content, **kwargs):
         _ = content

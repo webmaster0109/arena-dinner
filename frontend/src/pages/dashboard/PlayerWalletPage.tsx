@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import {} from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { ArrowDownToLine, ArrowUpRight, CheckCircle, Phone, ShieldCheck, Trophy, Wallet } from 'lucide-react';
 import { PageShell } from '../../components/layout/PageShell';
@@ -12,7 +12,6 @@ import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
 import { useSiteSettings } from '../../context/SiteSettingsContext';
 import {
-  ApiError,
   dashboardsApi,
   type PlayerWalletData,
   type PlayerWalletTransaction,
@@ -103,13 +102,12 @@ function getWithdrawalDestinationText(withdrawal: PlayerWithdrawalRecord) {
 }
 
 export function PlayerWalletPage() {
-  const navigate = useNavigate();
-  const { profile, refreshProfile } = useAuth();
+  const { refreshProfile } = useAuth();
   const { settings: siteSettings } = useSiteSettings();
   const { notify } = useNotification();
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<PlayerWalletData | null>(null);
-  const [topupAmount, setTopupAmount] = useState('500');
+  const [topupAmount, setTopupAmount] = useState('300');
   const [withdrawAmount, setWithdrawAmount] = useState('300');
   const [topupLoading, setTopupLoading] = useState(false);
   const [withdrawLoading, setWithdrawLoading] = useState(false);
@@ -169,24 +167,6 @@ export function PlayerWalletPage() {
       return;
     }
 
-    const profilePhone = (profile?.phone_number ?? '').trim();
-    if (!profilePhone) {
-      notify('warning', 'Phone number required', 'Add and verify your phone number before making a payment.');
-      navigate('/dashboard/profile?payment_phone=required&next=%2Fdashboard%2Fwallet');
-      return;
-    }
-    try {
-      const phoneStatus = await dashboardsApi.phoneVerificationStatus();
-      if (!phoneStatus.verified) {
-        notify('warning', 'Phone verification required', 'Verify your phone number before starting payment.');
-        navigate('/dashboard/profile?payment_phone=verify&next=%2Fdashboard%2Fwallet');
-        return;
-      }
-    } catch {
-      notify('warning', 'Verification unavailable', 'Could not validate phone verification right now.');
-      return;
-    }
-
     setTopupLoading(true);
     let transactionId: string | null = null;
     try {
@@ -230,11 +210,6 @@ export function PlayerWalletPage() {
         `₹${order.base_amount} credited. Total paid ₹${order.total_amount}.${invoiceText}`
       );
     } catch (error) {
-      if (error instanceof ApiError && error.status === 412) {
-        notify('warning', 'Phone verification required', error.detail);
-        navigate('/dashboard/profile?payment_phone=verify&next=%2Fdashboard%2Fwallet');
-        return;
-      }
       const message = error instanceof Error ? error.message : 'Unable to complete wallet top-up';
       if (transactionId && !/already verified/i.test(message)) {
         try {

@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AnimatePresence, motion } from 'framer-motion';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import gsap from 'gsap';
 import { pageVariants } from './lib/motion';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -473,16 +474,28 @@ function AppInner() {
   );
 }
 
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      staleTime: 30_000,
+      gcTime: 5 * 60_000,
+      retry: 1,
+    },
+  },
+});
+
 export default function App() {
   return (
-    <BrowserRouter>
-      <SiteSettingsProvider>
-        <NotificationProvider>
-          <AuthProvider>
-            <AppInner />
-          </AuthProvider>
-        </NotificationProvider>
-      </SiteSettingsProvider>
-    </BrowserRouter>
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <SiteSettingsProvider>
+          <NotificationProvider>
+            <AuthProvider>
+              <AppInner />
+            </AuthProvider>
+          </NotificationProvider>
+        </SiteSettingsProvider>
+      </BrowserRouter>
+    </QueryClientProvider>
   );
 }

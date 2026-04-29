@@ -1,7 +1,7 @@
 from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as DjangoUserAdmin
 
-from .models import EmailOTP, LoginDevice, PasswordResetToken, User
+from .models import EmailOTP, LoginDevice, PasswordResetToken, User, WalletLedger
 
 
 @admin.register(User)
@@ -69,3 +69,18 @@ class PasswordResetTokenAdmin(admin.ModelAdmin):
 class LoginDeviceAdmin(admin.ModelAdmin):
     list_display = ("user", "device_id", "last_ip", "last_location", "last_seen_at")
     search_fields = ("user__email", "user__username", "device_id")
+
+
+@admin.register(WalletLedger)
+class WalletLedgerAdmin(admin.ModelAdmin):
+    list_display = (
+        "user",
+        "direction",
+        "bucket",
+        "amount",
+        "wallet_balance_before",
+        "wallet_balance_after",
+        "created_at",
+    )
+    search_fields = ("user__email", "user__username", "idempotency_key", "external_reference")
+    list_filter = ("direction", "bucket")

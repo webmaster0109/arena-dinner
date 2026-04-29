@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowRight, CalendarDays, Clock3, ExternalLink, Newspaper, Search } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
 import { PageShell } from '../components/layout/PageShell';
 import { Input } from '../components/ui/Input';
 import { Button } from '../components/ui/Button';
 import { SkeletonNewsCard } from '../components/ui/Skeleton';
 import { newsApi, type NewsPost } from '../lib/api';
+import { queryKeys } from '../lib/queryKeys';
 import { useSiteSettings } from '../context/SiteSettingsContext';
 
 const CATEGORY_FILTERS: Array<{ value: 'all' | NewsPost['category']; label: string }> = [
@@ -110,38 +112,20 @@ export function NewsPage() {
   const websiteName = settings.website_name || 'ArenaDinner';
   const [searchParams, setSearchParams] = useSearchParams();
   const [search, setSearch] = useState(searchParams.get('q') ?? '');
-  const [loading, setLoading] = useState(true);
-  const [posts, setPosts] = useState<NewsPost[]>([]);
 
   const activeQuery = useMemo(() => searchParams.get('q') ?? '', [searchParams]);
   const activeCategory = useMemo(() => searchParams.get('category') ?? 'all', [searchParams]);
 
-  useEffect(() => {
-    let active = true;
-
-    const load = async () => {
-      setLoading(true);
-      try {
-        const result = await newsApi.list({
-          q: activeQuery || undefined,
-          category: activeCategory !== 'all' ? activeCategory : undefined,
-          limit: 100,
-        });
-        if (!active) return;
-        setPosts(result);
-      } catch {
-        if (!active) return;
-        setPosts([]);
-      } finally {
-        if (active) setLoading(false);
-      }
-    };
-
-    load();
-    return () => {
-      active = false;
-    };
-  }, [activeQuery, activeCategory]);
+  const { data: posts = [], isLoading: loading } = useQuery<NewsPost[]>({
+    queryKey: queryKeys.news(activeQuery || undefined, activeCategory !== 'all' ? activeCategory : undefined),
+    queryFn: () =>
+      newsApi.list({
+        q: activeQuery || undefined,
+        category: activeCategory !== 'all' ? activeCategory : undefined,
+        limit: 100,
+      }),
+    staleTime: 60_000,
+  });
 
   const handleSearch = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();

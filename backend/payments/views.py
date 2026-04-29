@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 from django.db import transaction as db_transaction
 from django.utils import timezone
 from rest_framework import permissions, status
@@ -7,10 +9,13 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.wallets import WalletError, credit_wallet, debit_wallet
+from config.observability import incr_counter, mark_webhook_seen, observe_event
 from payments.invoicing import generate_and_send_invoice_for_transaction
 from tournaments.models import Transaction, WithdrawalAuditLog, WithdrawalRequest
 
 from .services import get_cashfree_payout_service, get_cashfree_service
+
+logger = logging.getLogger(__name__)
 
 
 class CashfreeWebhookView(APIView):
@@ -26,6 +31,7 @@ class CashfreeWebhookView(APIView):
         raw_body = request.body or b""
 
         if not service.verify_webhook_signature(body=raw_body, signature=signature, timestamp=timestamp):
+            incr_counter("cashfree_webhook_invalid_signature_total", 1)
             return Response({"detail": "Invalid Cashfree webhook signature."}, status=status.HTTP_401_UNAUTHORIZED)
 
         event_type = str(request.data.get("type") or "").strip()
@@ -45,12 +51,26 @@ class CashfreeWebhookView(APIView):
         if not order_id:
             return Response({"ok": True, "ignored": True})
 
+        dedupe_key = f"{order_id}:{cf_payment_id or '-'}:{event_type or payment_status or '-'}"
+        if mark_webhook_seen("cashfree_payment", dedupe_key):
+            observe_event(
+                "duplicate_webhook",
+                provider="cashfree_payment",
+                dedupe_key=dedupe_key,
+                payment_order_id=order_id,
+                transaction_id=None,
+            )
+            return Response({"ok": True, "duplicate": True})
+
         processed_tx_id: str | None = None
+        tx_status: str | None = None
+        wallet_before: int | None = None
+        wallet_after: int | None = None
         with db_transaction.atomic():
             tx = (
                 Transaction.objects.select_for_update()
                 .filter(status=Transaction.Status.PENDING)
-                .filter(metadata__cashfree_order_id=order_id)
+                .filter(metadata__contains={"cashfree_order_id": order_id})
                 .order_by("-created_at")
                 .first()
             )
@@ -87,6 +107,8 @@ class CashfreeWebhookView(APIView):
                         )
                     metadata["wallet_before"] = delta.total_before
                     metadata["wallet_after"] = delta.total_after
+                    wallet_before = int(delta.total_before)
+                    wallet_after = int(delta.total_after)
                     metadata["deposit_before"] = delta.bucket_before
                     metadata["deposit_after"] = delta.bucket_after
                     metadata["base_amount"] = int(metadata.get("base_amount") or tx.amount)
@@ -95,6 +117,7 @@ class CashfreeWebhookView(APIView):
                     metadata["fee_percent"] = str(metadata.get("fee_percent") or "18")
             elif is_failed:
                 tx.status = Transaction.Status.FAILED
+                incr_counter("failed_payments_total", 1)
                 if failure_reason:
                     metadata["failure_reason"] = failure_reason
             else:
@@ -103,12 +126,27 @@ class CashfreeWebhookView(APIView):
             tx.metadata = metadata
             tx.save(update_fields=["status", "external_reference", "metadata"])
             processed_tx_id = str(tx.id)
+            tx_status = str(tx.status)
 
         if processed_tx_id and is_success:
             try:
                 generate_and_send_invoice_for_transaction(processed_tx_id)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Invoice generation failed for payment tx=%s: %s", processed_tx_id, exc)
+
+        observe_event(
+            "payment_webhook_processed",
+            provider="cashfree",
+            event_type=event_type,
+            payment_order_id=order_id,
+            transaction_id=processed_tx_id,
+            status=tx_status,
+            cf_payment_id=cf_payment_id or None,
+            payment_status=payment_status or None,
+            failure_reason=failure_reason or None,
+            wallet_before=wallet_before,
+            wallet_after=wallet_after,
+        )
 
         return Response({"ok": True})
 
@@ -126,6 +164,7 @@ class CashfreePayoutWebhookView(APIView):
         raw_body = request.body or b""
 
         if not service.verify_webhook_signature(body=raw_body, signature=signature, timestamp=timestamp):
+            incr_counter("cashfree_payout_webhook_invalid_signature_total", 1)
             return Response({"detail": "Invalid Cashfree payout webhook signature."}, status=status.HTTP_401_UNAUTHORIZED)
 
         event_type = str(request.data.get("type") or "").strip()
@@ -140,14 +179,27 @@ class CashfreePayoutWebhookView(APIView):
         if not transfer_id:
             return Response({"ok": True, "ignored": True})
 
+        dedupe_key = f"{transfer_id}:{event_type or transfer_status or '-'}"
+        if mark_webhook_seen("cashfree_payout", dedupe_key):
+            observe_event(
+                "duplicate_webhook",
+                provider="cashfree_payout",
+                dedupe_key=dedupe_key,
+                payout_transfer_id=transfer_id,
+            )
+            return Response({"ok": True, "duplicate": True})
+
+        withdrawal_id: str | None = None
+        final_status: str | None = None
         with db_transaction.atomic():
             withdrawal = (
                 WithdrawalRequest.objects.select_for_update()
-                .filter(metadata__cashfree_transfer_id=transfer_id)
+                .filter(metadata__contains={"cashfree_transfer_id": transfer_id})
                 .first()
             )
             if withdrawal is None:
                 return Response({"ok": True, "ignored": True})
+            withdrawal_id = str(withdrawal.id)
 
             metadata = dict(withdrawal.metadata or {})
             metadata["cashfree_transfer_status"] = transfer_status
@@ -166,6 +218,7 @@ class CashfreePayoutWebhookView(APIView):
                 withdrawal.status = WithdrawalRequest.Status.APPROVED
                 withdrawal.processed_at = timezone.now()
             elif final_failed:
+                incr_counter("failed_payouts_total", 1)
                 if withdrawal.status != WithdrawalRequest.Status.REJECTED:
                     try:
                         credit_wallet(withdrawal.user, amount=int(withdrawal.amount), bucket="winning")
@@ -177,6 +230,7 @@ class CashfreePayoutWebhookView(APIView):
 
             withdrawal.metadata = metadata
             withdrawal.save(update_fields=["status", "payout_reference", "metadata", "processed_at"])
+            final_status = str(withdrawal.status)
 
             if withdrawal.status != from_status:
                 WithdrawalAuditLog.objects.create(
@@ -186,5 +240,17 @@ class CashfreePayoutWebhookView(APIView):
                     to_status=withdrawal.status,
                     note=f"Cashfree payout webhook: {event_type} ({transfer_status})",
                 )
+
+        observe_event(
+            "payout_webhook_processed",
+            provider="cashfree",
+            event_type=event_type,
+            payout_transfer_id=transfer_id,
+            withdrawal_id=withdrawal_id,
+            status=final_status,
+            transfer_status=transfer_status or None,
+            transfer_utr=transfer_utr or None,
+            failure_reason=status_description or None,
+        )
 
         return Response({"ok": True})

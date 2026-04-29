@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { Eye, EyeOff, Mail, Lock } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
+import { GoogleAuthButton } from '../../components/auth/GoogleAuthButton';
 import { PageShell } from '../../components/layout/PageShell';
 import { BrandLockup } from '../../components/layout/BrandLockup';
 import { useNotification } from '../../context/NotificationContext';
@@ -25,7 +26,7 @@ function roleMatches(intendedRole: AuthRole, actualRole: string) {
 export function LoginPage({ intendedRole }: LoginPageProps) {
   const navigate = useNavigate();
   const { notify } = useNotification();
-  const { signIn, signOut } = useAuth();
+  const { signIn, signInWithGoogle, signOut } = useAuth();
   const { settings } = useSiteSettings();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -95,6 +96,26 @@ export function LoginPage({ intendedRole }: LoginPageProps) {
     }
   };
 
+  const handleGoogleLogin = async (credential: string) => {
+    setError('');
+    const requestedRole = intendedRole === 'admin' ? undefined : intendedRole;
+    const session = await signInWithGoogle({
+      credential,
+      role: requestedRole,
+    });
+
+    if (intendedRole && !roleMatches(intendedRole, session.profile.role)) {
+      await signOut();
+      const expected = intendedRole === 'player' ? 'player/captain' : intendedRole;
+      throw new Error(`This account does not have ${expected} access. Please use the correct login page.`);
+    }
+
+    notify('success', 'Welcome back!', 'Successfully signed in with Google.');
+    if (session.profile.role === 'admin') navigate('/admin');
+    else if (session.profile.role === 'organizer') navigate('/org/dashboard');
+    else navigate('/dashboard');
+  };
+
   return (
     <PageShell variant="public">
       <div className="min-h-[calc(100vh-64px)] arena-app flex">
@@ -139,6 +160,17 @@ export function LoginPage({ intendedRole }: LoginPageProps) {
 
             <h1 className="font-display text-3xl font-bold text-white mb-1">{content.title}</h1>
             <p className="text-slate-400 text-sm mb-8">{content.subtitle}</p>
+
+            {intendedRole !== 'admin' ? (
+              <>
+                <GoogleAuthButton text="signin_with" onCredential={handleGoogleLogin} disabled={loading} />
+                <div className="my-5 flex items-center gap-3">
+                  <div className="h-px flex-1 bg-arena-border" />
+                  <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">or continue with email</span>
+                  <div className="h-px flex-1 bg-arena-border" />
+                </div>
+              </>
+            ) : null}
 
             <form onSubmit={handleLogin} className="space-y-4">
               <Input

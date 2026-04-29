@@ -34,6 +34,10 @@ npm run dev
 Frontend uses `VITE_API_BASE_URL=/api` and proxies API requests to `VITE_BACKEND_ORIGIN`
 (default: `https://localhost:8000`) via Vite dev server.
 
+Google login/registration requires:
+- backend `.env`: `GOOGLE_OAUTH_CLIENT_IDS=<your-web-client-id>`
+- frontend `.env`: `VITE_GOOGLE_CLIENT_ID=<your-web-client-id>`
+
 ## 3) Quality Checks
 
 ```bash

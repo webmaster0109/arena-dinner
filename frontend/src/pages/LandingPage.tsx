@@ -430,7 +430,9 @@ export function LandingPage() {
             <div className="sec-head reveal">
               <div className="sec-head-left">
                 <div className="eyebrow"><span className="dot" />Featured This Week</div>
-                <h2 className="display sec-title">Tournaments<br />Open for Entry</h2>
+                <h2 className="display sec-title">Tournaments
+                  {/* <br />Open for Entry */}
+                </h2>
                 <p className="sec-sub">Hand-picked from active brackets. Register before slots close - most tournaments fill within the hour.</p>
               </div>
               <div className="sec-actions">

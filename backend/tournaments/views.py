@@ -1,8 +1,10 @@
 import logging
+import heapq
 
 from django.db import transaction as db_transaction
-from django.db.models import F, Q, Sum
+from django.db.models import F, Max, Q, Sum
 from django.utils import timezone
+from .notification_cache import get_unread_count, invalidate_unread_cache
 from rest_framework import permissions, status, viewsets
 from rest_framework.views import APIView
 from rest_framework.decorators import action
@@ -11,17 +13,24 @@ from rest_framework.response import Response
 
 from accounts.models import User
 from accounts.wallets import WalletError, credit_wallet, debit_wallet
+from config.observability import observe_event
 from config.email_events import send_refund_initiated_email
+from dashboards.read_models import get_tournament_leaderboard_rows
+from dashboards.tasks import queue_tournament_leaderboard_snapshot_refresh
+from .leaderboard import update_team_scores_bulk
+from .tasks import push_leaderboard_delta
 
 from .models import (
     EmailEventLog,
     KillFeedEvent,
     Match,
+    MatchSchedule,
     MatchResult,
     Notification,
     PrizeDistribution,
     PrizeDistributionEntry,
     Registration,
+    ScoreEvent,
     Team,
     Tenant,
     Tournament,
@@ -30,11 +39,14 @@ from .models import (
 from .serializers import (
     KillFeedEventSerializer,
     LeaderboardEntrySerializer,
+    MatchScheduleSerializer,
     NotificationSerializer,
     PrizeDistributionSerializer,
+    ScoreEventSerializer,
     TeamSerializer,
     TournamentSerializer,
 )
+from .scheduling import detect_tournament_schedule_conflicts, get_upcoming_match_heap
 
 
 logger = logging.getLogger(__name__)
@@ -85,7 +97,15 @@ class TournamentViewSet(viewsets.ModelViewSet):
         if not is_privileged:
             if self.action == "list":
                 queryset = queryset.filter(status__in=[Tournament.Status.OPEN, Tournament.Status.ONGOING])
-            elif self.action in {"retrieve", "teams", "leaderboard", "kill_feed"}:
+            elif self.action in {
+                "retrieve",
+                "teams",
+                "leaderboard",
+                "kill_feed",
+                "upcoming_matches",
+                "live_matches",
+                "overdue_matches",
+            }:
                 queryset = queryset.filter(
                     status__in=[
                         Tournament.Status.OPEN,
@@ -595,9 +615,86 @@ class TournamentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["get"], permission_classes=[permissions.AllowAny])
     def leaderboard(self, request, pk=None):
         tournament = self.get_object()
-        leaderboard = self._build_leaderboard(tournament)
+        leaderboard = get_tournament_leaderboard_rows(tournament.id)
+        if not leaderboard:
+            leaderboard = self._build_leaderboard(tournament)
         serializer = LeaderboardEntrySerializer(leaderboard, many=True)
         return Response(serializer.data)
+
+    @action(detail=True, methods=["get"], permission_classes=[permissions.AllowAny], url_path="matches/upcoming")
+    def upcoming_matches(self, request, pk=None):
+        tournament = self.get_object()
+        limit_raw = request.query_params.get("limit", "10")
+        try:
+            limit = min(100, max(1, int(limit_raw)))
+        except (TypeError, ValueError) as exc:
+            raise ValidationError({"detail": "limit must be a positive integer."}) from exc
+
+        heap = get_upcoming_match_heap(tournament_id=tournament.id, limit=limit)
+        ordered_schedules = []
+        while heap and len(ordered_schedules) < limit:
+            ordered_schedules.append(heapq.heappop(heap)[2])
+
+        return Response(
+            {
+                "next_match": MatchScheduleSerializer(ordered_schedules[0]).data if ordered_schedules else None,
+                "results": MatchScheduleSerializer(ordered_schedules, many=True).data,
+            }
+        )
+
+    @action(detail=True, methods=["get"], permission_classes=[permissions.AllowAny], url_path="matches/live")
+    def live_matches(self, request, pk=None):
+        tournament = self.get_object()
+        queryset = (
+            MatchSchedule.objects.select_related("match")
+            .filter(
+                tournament=tournament,
+                match__status__in=[Match.Status.LOBBY, Match.Status.IN_PROGRESS],
+            )
+            .order_by("scheduled_at", "match__match_number")
+        )
+        return Response(MatchScheduleSerializer(queryset, many=True).data)
+
+    @action(detail=True, methods=["get"], permission_classes=[permissions.AllowAny], url_path="matches/overdue")
+    def overdue_matches(self, request, pk=None):
+        tournament = self.get_object()
+        now = timezone.now()
+        queryset = (
+            MatchSchedule.objects.select_related("match")
+            .filter(
+                tournament=tournament,
+                scheduled_at__lt=now,
+                match__status__in=[Match.Status.SCHEDULED, Match.Status.LOBBY],
+            )
+            .order_by("scheduled_at", "match__match_number")
+        )
+        return Response(MatchScheduleSerializer(queryset, many=True).data)
+
+    @action(detail=True, methods=["get"], permission_classes=[IsOrganizerOrAdmin], url_path="matches/conflicts")
+    def match_schedule_conflicts(self, request, pk=None):
+        tournament = self.get_object()
+        if request.user.role == "organizer" and tournament.organizer_id != request.user.id:
+            return Response(
+                {"detail": "Only the tournament organizer can inspect match schedule conflicts."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        conflicts = detect_tournament_schedule_conflicts(tournament_id=tournament.id)
+        return Response(
+            {
+                "count": len(conflicts),
+                "results": [
+                    {
+                        "left_schedule_id": conflict.left_schedule_id,
+                        "left_match_number": conflict.left_match_number,
+                        "right_schedule_id": conflict.right_schedule_id,
+                        "right_match_number": conflict.right_match_number,
+                        "starts_at": conflict.starts_at,
+                    }
+                    for conflict in conflicts
+                ],
+            }
+        )
 
     @action(detail=True, methods=["get", "post"], permission_classes=[permissions.AllowAny], url_path="kill-feed")
     def kill_feed(self, request, pk=None):
@@ -719,27 +816,24 @@ class TournamentViewSet(viewsets.ModelViewSet):
         except (TypeError, ValueError) as exc:
             raise ValidationError({"detail": "match_number must be a positive integer."}) from exc
 
-        match, _ = Match.objects.get_or_create(
-            tournament=tournament,
-            match_number=match_number,
-            defaults={"round": 1, "status": Match.Status.IN_PROGRESS},
-        )
-
-        valid_team_ids = set(
-            Registration.objects.filter(tournament=tournament).values_list("team_id", flat=True)
-        )
-        valid_team_id_strings = {str(value) for value in valid_team_ids}
+        valid_team_ids = set(Registration.objects.filter(tournament=tournament).values_list("team_id", flat=True))
+        valid_team_id_map = {str(value): value for value in valid_team_ids}
+        parsed_entries_by_team_id: dict[str, dict] = {}
 
         for entry in entries:
             if not isinstance(entry, dict):
                 raise ValidationError({"detail": "each entry must be an object."})
 
-            team_id = str(entry.get("team_id") or "").strip()
-            if not team_id:
+            team_id_str = str(entry.get("team_id") or "").strip()
+            if not team_id_str:
                 raise ValidationError({"detail": "team_id is required for each entry."})
 
-            if team_id not in valid_team_id_strings:
-                raise ValidationError({"detail": f"Team {team_id} is not registered in this tournament."})
+            if team_id_str in parsed_entries_by_team_id:
+                raise ValidationError({"detail": f"Duplicate team entry submitted for {team_id_str}."})
+
+            team_id = valid_team_id_map.get(team_id_str)
+            if team_id is None:
+                raise ValidationError({"detail": f"Team {team_id_str} is not registered in this tournament."})
 
             placement_raw = entry.get("placement")
             placement_value = None
@@ -763,22 +857,89 @@ class TournamentViewSet(viewsets.ModelViewSet):
             kill_points = kills_value
             total_points = placement_points + kill_points
 
-            MatchResult.objects.update_or_create(
-                match=match,
-                team_id=team_id,
-                defaults={
-                    "placement": placement_value,
-                    "kills": kills_value,
-                    "placement_points": placement_points,
-                    "kill_points": kill_points,
-                    "total_points": total_points,
-                },
+            parsed_entries_by_team_id[team_id_str] = {
+                "team_id": team_id,
+                "placement": placement_value,
+                "kills": kills_value,
+                "placement_points": placement_points,
+                "kill_points": kill_points,
+                "total_points": total_points,
+            }
+
+        parsed_entries = list(parsed_entries_by_team_id.values())
+        submitted_team_ids = [row["team_id"] for row in parsed_entries]
+        team_name_map = {
+            str(team_id): name
+            for team_id, name in Team.objects.filter(id__in=submitted_team_ids).values_list("id", "name")
+        }
+
+        with db_transaction.atomic():
+            match = Match.objects.select_for_update().filter(tournament=tournament, match_number=match_number).first()
+            if match is None:
+                match = Match.objects.create(
+                    tournament=tournament,
+                    match_number=match_number,
+                    round=1,
+                    status=Match.Status.IN_PROGRESS,
+                )
+            elif match.status == Match.Status.SCHEDULED:
+                match.status = Match.Status.IN_PROGRESS
+                match.started_at = match.started_at or timezone.now()
+                match.save(update_fields=["status", "started_at"])
+
+            locked_tournament = Tournament.objects.select_for_update().get(id=tournament.id)
+
+            result_objects = [
+                MatchResult(
+                    match=match,
+                    team_id=row["team_id"],
+                    placement=row["placement"],
+                    kills=row["kills"],
+                    placement_points=row["placement_points"],
+                    kill_points=row["kill_points"],
+                    total_points=row["total_points"],
+                )
+                for row in parsed_entries
+            ]
+            MatchResult.objects.bulk_create(
+                result_objects,
+                update_conflicts=True,
+                unique_fields=["match", "team"],
+                update_fields=["placement", "kills", "placement_points", "kill_points", "total_points"],
             )
 
-        if tournament.status in {Tournament.Status.OPEN, Tournament.Status.DRAFT}:
-            tournament.status = Tournament.Status.ONGOING
-            tournament.start_date = timezone.now()
-            tournament.save(update_fields=["status", "start_date", "updated_at"])
+            current_version = (
+                ScoreEvent.objects.filter(tournament=locked_tournament, match=match)
+                .aggregate(max_version=Max("version"))
+                .get("max_version")
+                or 0
+            )
+            next_version = int(current_version) + 1
+
+            ScoreEvent.objects.bulk_create(
+                [
+                    ScoreEvent(
+                        tournament=locked_tournament,
+                        match=match,
+                        team_id=row["team_id"],
+                        placement=row["placement"],
+                        kills=row["kills"],
+                        placement_points=row["placement_points"],
+                        kill_points=row["kill_points"],
+                        total_points=row["total_points"],
+                        version=next_version,
+                        created_by=request.user,
+                    )
+                    for row in parsed_entries
+                ]
+            )
+
+            if locked_tournament.status in {Tournament.Status.OPEN, Tournament.Status.DRAFT}:
+                locked_tournament.status = Tournament.Status.ONGOING
+                locked_tournament.start_date = timezone.now()
+                locked_tournament.save(update_fields=["status", "start_date", "updated_at"])
+
+            tournament = locked_tournament
 
         mark_completed = request.data.get("mark_completed")
         prize_distribution = None
@@ -800,17 +961,92 @@ class TournamentViewSet(viewsets.ModelViewSet):
                     triggered_by=request.user,
                 )
 
-        leaderboard = self._build_leaderboard(tournament)
+        def _after_commit_scoring_pipeline() -> None:
+            update_team_scores_bulk(
+                tournament_id=str(tournament.id),
+                entries=[
+                    {
+                        "team_id": str(row["team_id"]),
+                        "team_name": team_name_map.get(str(row["team_id"]), "Unknown"),
+                        "kills": int(row["kills"] or 0),
+                        "placement_pts": int(row["placement_points"] or 0),
+                        "kill_pts": int(row["kill_points"] or 0),
+                        "total_pts": int(row["total_points"] or 0),
+                    }
+                    for row in parsed_entries
+                ],
+            )
+            push_leaderboard_delta.apply_async((str(tournament.id),), countdown=0)
+            queue_tournament_leaderboard_snapshot_refresh(tournament.id, countdown=0)
+
+        db_transaction.on_commit(_after_commit_scoring_pipeline)
+        observe_event(
+            "match_scores_submitted",
+            tournament_id=str(tournament.id),
+            match_id=str(match.id),
+            score_version=int(next_version),
+            submitted_entries=len(parsed_entries),
+            marked_completed=bool(isinstance(mark_completed, bool) and mark_completed),
+            actor_user_id=str(request.user.id),
+        )
+
+        leaderboard = get_tournament_leaderboard_rows(tournament.id)
+        if not leaderboard:
+            leaderboard = self._build_leaderboard(tournament)
         return Response(
             {
                 "ok": True,
                 "match_number": match_number,
+                "score_version": next_version,
                 "leaderboard": LeaderboardEntrySerializer(leaderboard, many=True).data,
                 "prize_distribution": (
                     PrizeDistributionSerializer(prize_distribution).data
                     if prize_distribution is not None
                     else None
                 ),
+            }
+        )
+
+    @action(detail=True, methods=["get"], permission_classes=[IsOrganizerOrAdmin], url_path="score-events")
+    def score_events(self, request, pk=None):
+        tournament = self.get_object()
+        if not self._can_manage_live(request.user, tournament):
+            return Response(
+                {"detail": "Only the tournament organizer can view score events."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        match_number_raw = request.query_params.get("match_number")
+        version_raw = request.query_params.get("version")
+        limit_raw = request.query_params.get("limit", "200")
+
+        queryset = ScoreEvent.objects.filter(tournament=tournament).select_related("team")
+
+        if match_number_raw not in (None, ""):
+            try:
+                match_number = int(match_number_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError({"detail": "match_number must be an integer."}) from exc
+            queryset = queryset.filter(match__match_number=match_number)
+
+        if version_raw not in (None, ""):
+            try:
+                version = int(version_raw)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError({"detail": "version must be an integer."}) from exc
+            queryset = queryset.filter(version=version)
+
+        try:
+            limit = int(limit_raw)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError({"detail": "limit must be an integer."}) from exc
+        limit = min(500, max(1, limit))
+
+        events = queryset.order_by("-created_at")[:limit]
+        return Response(
+            {
+                "count": len(events),
+                "results": ScoreEventSerializer(events, many=True).data,
             }
         )
 
@@ -859,7 +1095,7 @@ class NotificationListView(APIView):
             limit = 20
 
         queryset = Notification.objects.filter(user=request.user).order_by("-created_at")[:limit]
-        unread_count = Notification.objects.filter(user=request.user, is_read=False).count()
+        unread_count = get_unread_count(request.user.id)
         return Response(
             {
                 "results": NotificationSerializer(queryset, many=True).data,
@@ -879,7 +1115,10 @@ class NotificationMarkReadView(APIView):
                 id=notification_id,
                 is_read=False,
             ).update(is_read=True)
+            if updated:
+                invalidate_unread_cache(request.user.id)
             return Response({"ok": updated > 0})
 
         updated = Notification.objects.filter(user=request.user, is_read=False).update(is_read=True)
+        invalidate_unread_cache(request.user.id)
         return Response({"ok": True, "updated": updated})

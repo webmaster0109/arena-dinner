@@ -3,12 +3,14 @@ from django.contrib import admin
 from .models import (
     EmailEventLog,
     Match,
+    MatchSchedule,
     MatchResult,
     Notification,
     PaymentInvoice,
     PrizeDistribution,
     PrizeDistributionEntry,
     Registration,
+    ScoreEvent,
     Team,
     TeamJoinInvitation,
     TeamJoinRequest,
@@ -28,7 +30,9 @@ admin.site.register(TeamJoinInvitation)
 admin.site.register(TeamJoinRequest)
 admin.site.register(Registration)
 admin.site.register(Match)
+admin.site.register(MatchSchedule)
 admin.site.register(MatchResult)
+admin.site.register(ScoreEvent)
 admin.site.register(Notification)
 admin.site.register(Transaction)
 admin.site.register(PaymentInvoice)

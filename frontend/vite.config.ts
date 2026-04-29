@@ -43,6 +43,7 @@ export default defineConfig({
               if (normalizedId.includes('/gsap/')) return 'vendor-gsap';
               if (normalizedId.includes('/lucide-react/')) return 'vendor-icons';
               if (normalizedId.includes('/@tanstack/react-query/')) return 'vendor-query';
+              if (normalizedId.includes('/@msgpack/')) return 'vendor-msgpack';
               return 'vendor';
             }
 

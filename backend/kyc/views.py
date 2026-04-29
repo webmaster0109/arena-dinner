@@ -10,6 +10,7 @@ from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from config.rate_limits import hit_rate_limit, reject_response_for_rule
 from payments.services import (
     CashfreeVerificationError,
     get_cashfree_phone_otp_service,
@@ -93,6 +94,10 @@ class KYCVerifyPANView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
 
     def post(self, request: Request) -> Response:
+        allowed, retry_after = hit_rate_limit("kyc_submit", str(request.user.id))
+        if not allowed:
+            return reject_response_for_rule("kyc_submit", retry_after)
+
         kyc, _ = KYCProfile.objects.get_or_create(user=request.user)
 
         if kyc.status == KYCProfile.Status.VERIFIED:
@@ -204,6 +209,10 @@ class KYCAadhaarOTPRequestView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
 
     def post(self, request: Request) -> Response:
+        allowed, retry_after = hit_rate_limit("otp_send", str(request.user.id))
+        if not allowed:
+            return reject_response_for_rule("otp_send", retry_after)
+
         kyc, _ = KYCProfile.objects.get_or_create(user=request.user)
 
         if kyc.status == KYCProfile.Status.VERIFIED:
@@ -283,6 +292,10 @@ class KYCAadhaarOTPVerifyView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
 
     def post(self, request: Request) -> Response:
+        allowed, retry_after = hit_rate_limit("otp_verify", str(request.user.id))
+        if not allowed:
+            return reject_response_for_rule("otp_verify", retry_after)
+
         kyc, _ = KYCProfile.objects.get_or_create(user=request.user)
 
         if kyc.status == KYCProfile.Status.VERIFIED:
@@ -584,6 +597,10 @@ class PhoneOTPRequestView(APIView):
         if not phone_raw:
             return Response({"detail": "phone_number is required."}, status=status.HTTP_400_BAD_REQUEST)
 
+        allowed, retry_after = hit_rate_limit("otp_send", phone_raw)
+        if not allowed:
+            return reject_response_for_rule("otp_send", retry_after)
+
         service = get_cashfree_phone_otp_service()
         if not settings.CASHFREE_PHONE_OTP_ENABLED:
             return Response(
@@ -677,6 +694,10 @@ class PhoneOTPVerifyView(APIView):
 
         session_id = str(request.data.get("session_id") or "").strip()
         otp = str(request.data.get("otp") or "").strip()
+
+        allowed, retry_after = hit_rate_limit("otp_verify", session_id or str(request.user.id))
+        if not allowed:
+            return reject_response_for_rule("otp_verify", retry_after)
 
         if not session_id or not otp:
             return Response(

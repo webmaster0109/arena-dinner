@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 from io import BytesIO
@@ -405,3 +406,31 @@ def generate_and_send_invoice_for_transaction(transaction_id: str) -> PaymentInv
         ]
     )
     return invoice
+
+
+def sync_invoice_statuses_bulk(*, lookback_days: int = 30) -> int:
+    """
+    Bulk-sync PaymentInvoice.payment_status from linked Transaction.status.
+    Useful for periodic reconciliation jobs and avoiding per-row invoice.save() loops.
+    """
+    cutoff = timezone.now() - timedelta(days=max(1, int(lookback_days)))
+    invoices = list(
+        PaymentInvoice.objects.select_related("transaction")
+        .filter(updated_at__gte=cutoff)
+        .only("id", "payment_status", "updated_at", "transaction__status")
+    )
+    if not invoices:
+        return 0
+
+    now = timezone.now()
+    dirty: list[PaymentInvoice] = []
+    for invoice in invoices:
+        desired_status = str(invoice.transaction.status or "")
+        if desired_status and invoice.payment_status != desired_status:
+            invoice.payment_status = desired_status
+            invoice.updated_at = now
+            dirty.append(invoice)
+
+    if dirty:
+        PaymentInvoice.objects.bulk_update(dirty, ["payment_status", "updated_at"])
+    return len(dirty)

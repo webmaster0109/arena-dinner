@@ -6,6 +6,7 @@ from .views import (
     AdminUserCaptainAssignmentView,
     AdminDashboardView,
     AdminFinanceOverviewView,
+    AdminObservabilityView,
     AdminWithdrawalActionView,
     AdminWithdrawalListView,
     AdminSettingsView,
@@ -149,6 +150,7 @@ urlpatterns = [
         name="dashboard-admin-user-captain-assignment",
     ),
     path("admin/finance/", AdminFinanceOverviewView.as_view(), name="dashboard-admin-finance"),
+    path("admin/observability/", AdminObservabilityView.as_view(), name="dashboard-admin-observability"),
     path("admin/withdrawals/", AdminWithdrawalListView.as_view(), name="dashboard-admin-withdrawals"),
     path(
         "admin/withdrawals/<uuid:withdrawal_id>/action/",

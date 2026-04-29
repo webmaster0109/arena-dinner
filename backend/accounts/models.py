@@ -74,6 +74,52 @@ class User(AbstractUser):
         return self.username or self.email
 
 
+class WalletLedger(models.Model):
+    class Direction(models.TextChoices):
+        CREDIT = "credit", "Credit"
+        DEBIT = "debit", "Debit"
+
+    class Bucket(models.TextChoices):
+        DEPOSIT = "deposit", "Deposit"
+        WINNING = "winning", "Winning"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="wallet_ledger_entries",
+    )
+    direction = models.CharField(max_length=8, choices=Direction.choices)
+    bucket = models.CharField(max_length=16, choices=Bucket.choices)
+    amount = models.PositiveIntegerField()
+
+    bucket_balance_before = models.IntegerField()
+    bucket_balance_after = models.IntegerField()
+    wallet_balance_before = models.IntegerField()
+    wallet_balance_after = models.IntegerField()
+
+    idempotency_key = models.CharField(max_length=128, unique=True, blank=True, null=True)
+    external_reference = models.CharField(max_length=160, blank=True, null=True, db_index=True)
+    source_model = models.CharField(max_length=80, blank=True, null=True)
+    source_id = models.CharField(max_length=80, blank=True, null=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["user", "-created_at"], name="wallet_ledger_user_date_idx"),
+            models.Index(fields=["user", "bucket", "-created_at"], name="wallet_ledger_bucket_idx"),
+            models.Index(fields=["direction", "-created_at"], name="wallet_ledger_direction_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0),
+                name="wallet_ledger_amount_positive",
+            ),
+        ]
+
+
 class EmailOTP(models.Model):
     class Purpose(models.TextChoices):
         REGISTER = "register", "Register"

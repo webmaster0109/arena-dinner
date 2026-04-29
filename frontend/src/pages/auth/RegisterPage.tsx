@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { Mail, Lock, User, Gamepad2, Gift, ShieldCheck } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Input, Select } from '../../components/ui/Input';
+import { GoogleAuthButton } from '../../components/auth/GoogleAuthButton';
 import { PageShell } from '../../components/layout/PageShell';
 import { BrandLockup } from '../../components/layout/BrandLockup';
 import { useNotification } from '../../context/NotificationContext';
@@ -21,7 +22,7 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { notify } = useNotification();
-  const { signIn, signOut } = useAuth();
+  const { signIn, signInWithGoogle, signOut } = useAuth();
   const { settings } = useSiteSettings();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -142,6 +143,31 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
     }
   };
 
+  const handleGoogleRegister = async (credential: string) => {
+    setError('');
+    setLoading(true);
+    try {
+      const selectedRole = intendedRole ?? (form.role === 'organizer' ? 'organizer' : 'player');
+      const session = await signInWithGoogle({
+        credential,
+        role: selectedRole,
+        username: form.username || undefined,
+        referral_code: refCode.trim() || undefined,
+      });
+
+      if (intendedRole && session.profile.role !== intendedRole) {
+        await signOut();
+        throw new Error('Account role mismatch. Please use the correct registration page.');
+      }
+
+      notify('success', 'Account created!', `Welcome to ${websiteName} via Google.`);
+      if (session.profile.role === 'organizer') navigate('/org/dashboard');
+      else navigate('/dashboard');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const title = intendedRole === 'organizer' ? 'Create organizer account' : intendedRole === 'player' ? 'Create player account' : 'Create account';
   const subtitle = intendedRole === 'organizer'
     ? 'Register as tournament organizer'
@@ -167,6 +193,13 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
           <div className="arena-card p-8">
           <h1 className="font-display text-3xl font-bold text-white mb-1">{title}</h1>
           <p className="text-slate-400 text-sm mb-6">{subtitle}</p>
+
+          <GoogleAuthButton text="signup_with" onCredential={handleGoogleRegister} disabled={loading} />
+          <div className="my-5 flex items-center gap-3">
+            <div className="h-px flex-1 bg-arena-border" />
+            <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">or register with email</span>
+            <div className="h-px flex-1 bg-arena-border" />
+          </div>
 
           {refCode && (
             <div className="flex items-center gap-3 bg-gold-500/10 border border-gold-500/20 rounded-xl px-4 py-3 mb-5">

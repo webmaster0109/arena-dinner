@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Search, SlidersHorizontal, X } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
 import { PageShell } from '../components/layout/PageShell';
 import { TournamentCard } from '../components/tournament/TournamentCard';
 import { SkeletonTournamentCard } from '../components/ui/Skeleton';
 import { tournamentsApi } from '../lib/api';
+import { queryKeys } from '../lib/queryKeys';
 import type { GameType, Tournament, TournamentStatus } from '../types/database';
 
 type Filter = {
@@ -33,8 +35,6 @@ const ENTRY_OPTIONS = [
 ];
 
 export function TournamentsPage() {
-  const [tournaments, setTournaments] = useState<Tournament[]>([]);
-  const [loading, setLoading] = useState(true);
   const [filters, setFilters] = useState<Filter>({
     search: '',
     game: 'all',
@@ -42,23 +42,11 @@ export function TournamentsPage() {
     entryType: 'all',
   });
 
-  useEffect(() => {
-    let active = true;
-
-    const load = async () => {
-      try {
-        const data = await tournamentsApi.list();
-        if (active) setTournaments(data);
-      } finally {
-        if (active) setLoading(false);
-      }
-    };
-
-    load();
-    return () => {
-      active = false;
-    };
-  }, []);
+  const { data: tournaments = [], isLoading: loading } = useQuery<Tournament[]>({
+    queryKey: queryKeys.tournaments(),
+    queryFn: () => tournamentsApi.list(),
+    staleTime: 30_000,
+  });
 
   const updateFilter = <K extends keyof Filter>(key: K, value: Filter[K]) => {
     setFilters((f) => ({ ...f, [key]: value }));

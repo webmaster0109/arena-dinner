@@ -22,8 +22,7 @@ class Command(BaseCommand):
             start_date__gt=now,
             start_date__lte=now + timedelta(hours=24),
         )
-        sent_count = 0
-
+        reminder_candidates: list[dict] = []
         for tournament in queryset.iterator():
             hours_left = max(0, (tournament.start_date - now).total_seconds() / 3600)
             reminder_hours = 1 if hours_left <= 1 else 24
@@ -38,20 +37,54 @@ class Command(BaseCommand):
                 user = registration.team.captain
                 if user is None:
                     continue
+                reminder_candidates.append(
+                    {
+                        "user": user,
+                        "user_id": user.id,
+                        "tournament": tournament,
+                        "tournament_id": tournament.id,
+                        "event_key": event_key,
+                        "reminder_hours": reminder_hours,
+                    }
+                )
 
-                _, created = EmailEventLog.objects.get_or_create(
-                    user=user,
-                    tournament=tournament,
-                    event_key=event_key,
+        sent_count = 0
+        if reminder_candidates:
+            user_ids = {item["user_id"] for item in reminder_candidates}
+            tournament_ids = {item["tournament_id"] for item in reminder_candidates}
+            event_keys = {item["event_key"] for item in reminder_candidates}
+            existing_keys = set(
+                EmailEventLog.objects.filter(
+                    user_id__in=user_ids,
+                    tournament_id__in=tournament_ids,
+                    event_key__in=event_keys,
+                ).values_list("user_id", "tournament_id", "event_key")
+            )
+
+            new_candidates = [
+                item
+                for item in reminder_candidates
+                if (item["user_id"], item["tournament_id"], item["event_key"]) not in existing_keys
+            ]
+            if new_candidates:
+                EmailEventLog.objects.bulk_create(
+                    [
+                        EmailEventLog(
+                            user_id=item["user_id"],
+                            tournament_id=item["tournament_id"],
+                            event_key=item["event_key"],
+                        )
+                        for item in new_candidates
+                    ],
+                    ignore_conflicts=True,
                 )
-                if not created:
-                    continue
-                send_tournament_start_reminder_email(
-                    user=user,
-                    tournament=tournament,
-                    hours_left=reminder_hours,
-                )
-                sent_count += 1
+                for item in new_candidates:
+                    send_tournament_start_reminder_email(
+                        user=item["user"],
+                        tournament=item["tournament"],
+                        hours_left=item["reminder_hours"],
+                    )
+                sent_count = len(new_candidates)
 
         self.stdout.write(self.style.SUCCESS(f"Tournament reminder emails sent: {sent_count}"))
 
@@ -73,7 +106,7 @@ class Command(BaseCommand):
             organizers.setdefault(organizer.id, {"organizer": organizer, "required_amount": 0})
             organizers[organizer.id]["required_amount"] += tournament.prize_pool
 
-        sent_count = 0
+        candidates: list[dict] = []
         today_key = timezone.localdate().strftime("%Y%m%d")
 
         for entry in organizers.values():
@@ -82,21 +115,49 @@ class Command(BaseCommand):
             if organizer.wallet_balance >= required_amount:
                 continue
 
-            event_key = f"organizer_low_balance_{today_key}"
-            _, created = EmailEventLog.objects.get_or_create(
-                user=organizer,
-                tournament=None,
-                event_key=event_key,
+            candidates.append(
+                {
+                    "organizer": organizer,
+                    "required_amount": required_amount,
+                    "event_key": f"organizer_low_balance_{today_key}",
+                }
             )
-            if not created:
-                continue
 
-            send_low_balance_alert_email(
-                organizer=organizer,
-                required_amount=required_amount,
-                current_balance=organizer.wallet_balance,
+        sent_count = 0
+        if candidates:
+            user_ids = {item["organizer"].id for item in candidates}
+            event_keys = {item["event_key"] for item in candidates}
+            existing_keys = set(
+                EmailEventLog.objects.filter(
+                    user_id__in=user_ids,
+                    tournament__isnull=True,
+                    event_key__in=event_keys,
+                ).values_list("user_id", "event_key")
             )
-            sent_count += 1
+
+            new_candidates = [
+                item
+                for item in candidates
+                if (item["organizer"].id, item["event_key"]) not in existing_keys
+            ]
+            if new_candidates:
+                EmailEventLog.objects.bulk_create(
+                    [
+                        EmailEventLog(
+                            user_id=item["organizer"].id,
+                            tournament=None,
+                            event_key=item["event_key"],
+                        )
+                        for item in new_candidates
+                    ],
+                    ignore_conflicts=True,
+                )
+                for item in new_candidates:
+                    send_low_balance_alert_email(
+                        organizer=item["organizer"],
+                        required_amount=item["required_amount"],
+                        current_balance=item["organizer"].wallet_balance,
+                    )
+                sent_count = len(new_candidates)
 
         self.stdout.write(self.style.SUCCESS(f"Low-balance alert emails sent: {sent_count}"))
-

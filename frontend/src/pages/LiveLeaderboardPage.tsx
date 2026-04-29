@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useParams, Link, useLocation } from 'react-router-dom';
+import { AnimatePresence, motion } from 'framer-motion';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft, TrendingUp, TrendingDown, Minus,
-  Skull, Maximize2, RefreshCw, Play, Flag, Save, Plus, Crown, Star
+  Skull, Maximize2, RefreshCw, Play, Flag, Save, Plus, Crown, Star, Wifi, WifiOff
 } from 'lucide-react';
-import { useRealtimeLeaderboard } from '../hooks/useRealtimeLeaderboard';
+import { useLiveLeaderboard } from '../hooks/useLiveLeaderboard';
 import { formatCurrency, getGameConfig } from '../lib/utils';
 import { Badge } from '../components/ui/Badge';
 import { Skeleton, SkeletonTableRows } from '../components/ui/Skeleton';
@@ -13,6 +15,7 @@ import { useAuth } from '../context/AuthContext';
 import { useNotification } from '../context/NotificationContext';
 import type { Tournament } from '../types/database';
 import { PageShell } from '../components/layout/PageShell';
+import { queryKeys } from '../lib/queryKeys';
 
 const SINGLE_MATCH_LABEL = 'Match 1';
 const LIVE_POLL_INTERVAL_MS = 8000;
@@ -45,18 +48,11 @@ export function LiveLeaderboardPage() {
   const location = useLocation();
   const { profile } = useAuth();
   const { notify } = useNotification();
+  const queryClient = useQueryClient();
 
-  const [tournament, setTournament] = useState<Tournament | null>(null);
-  const [tournamentLoading, setTournamentLoading] = useState(true);
-  const [killFeed, setKillFeed] = useState<KillFeedEventApi[]>([]);
-  const [killFeedLoading, setKillFeedLoading] = useState(true);
   const [elapsed, setElapsed] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
-  const [prizeDistribution, setPrizeDistribution] = useState<PrizeDistributionApi | null>(null);
-  const [prizeDistributionLoading, setPrizeDistributionLoading] = useState(false);
-
   const [controlRows, setControlRows] = useState<ControlRow[]>([]);
-  const [controlLoading, setControlLoading] = useState(false);
   const [savingStandings, setSavingStandings] = useState(false);
   const [selectedAttackerId, setSelectedAttackerId] = useState('');
   const [victimTeamName, setVictimTeamName] = useState('');
@@ -66,6 +62,14 @@ export function LiveLeaderboardPage() {
   const [isPageVisible, setIsPageVisible] = useState(
     () => (typeof document === 'undefined' ? true : document.visibilityState === 'visible'),
   );
+
+  // Tournament detail
+  const { data: tournament = null, isLoading: tournamentLoading } = useQuery<Tournament | null>({
+    queryKey: queryKeys.tournament(id),
+    queryFn: () => tournamentsApi.detail(id).catch(() => null),
+    enabled: Boolean(id),
+    staleTime: 10_000,
+  });
 
   const tournamentOwnerId = useMemo(() => {
     const tournamentData = tournament as TournamentWithLegacyOwner | null;
@@ -83,10 +87,36 @@ export function LiveLeaderboardPage() {
   const isLive = tournament?.status === 'ongoing';
   const isEnded = tournament?.status === 'completed' || tournament?.status === 'cancelled';
   const isUpcoming = Boolean(tournament) && !isLive && !isEnded;
-  const { entries, loading } = useRealtimeLeaderboard(id, {
-    pollingEnabled: isLive,
-    isPageVisible,
-    intervalMs: LIVE_POLL_INTERVAL_MS,
+
+  // Leaderboard: WebSocket for live, HTTP poll for fallback.
+  const { entries, loading, connected: wsConnected } = useLiveLeaderboard(id, {
+    wsEnabled: isLive || isEnded,
+    pollIntervalMs: isPageVisible ? LIVE_POLL_INTERVAL_MS : 0,
+  });
+
+  // Kill feed
+  const { data: killFeed = [], isLoading: killFeedLoading } = useQuery<KillFeedEventApi[]>({
+    queryKey: queryKeys.killFeed(id),
+    queryFn: () => tournamentsApi.killFeed(id),
+    enabled: Boolean(id) && isPageVisible,
+    staleTime: 3000,
+    refetchInterval: isLive && isPageVisible ? LIVE_POLL_INTERVAL_MS : false,
+  });
+
+  // Prize distribution (only after tournament ends)
+  const { data: prizeDistribution = null, isLoading: prizeDistributionLoading } = useQuery<PrizeDistributionApi | null>({
+    queryKey: ['prize-distribution', id],
+    queryFn: () => tournamentsApi.prizeDistribution(id).catch(() => null),
+    enabled: Boolean(id) && isEnded,
+    staleTime: 60_000,
+  });
+
+  // Live control data (organizer only)
+  const { data: controlData, isLoading: controlLoading } = useQuery<LiveControlData | null>({
+    queryKey: ['live-control', id],
+    queryFn: () => tournamentsApi.liveControl(id, 1).catch(() => null),
+    enabled: Boolean(id) && canManageLive,
+    staleTime: 5000,
   });
 
   const chickenDinnerPrize = useMemo(() => {
@@ -136,21 +166,10 @@ export function LiveLeaderboardPage() {
     return Array.from(grouped.values()).sort((a, b) => a.position - b.position);
   }, [prizeDistribution, tournament?.team_size]);
 
+  // Sync control data into editable rows whenever the query refreshes.
   useEffect(() => {
-    if (typeof document === 'undefined') return;
-
-    const onVisibilityChange = () => {
-      setIsPageVisible(document.visibilityState === 'visible');
-    };
-
-    document.addEventListener('visibilitychange', onVisibilityChange);
-    return () => {
-      document.removeEventListener('visibilitychange', onVisibilityChange);
-    };
-  }, []);
-
-  const applyControlData = (data: LiveControlData) => {
-    const rows = data.entries.map((entry) => ({
+    if (!controlData) return;
+    const rows = controlData.entries.map((entry) => ({
       teamId: entry.team_id,
       teamName: entry.team_name,
       placement: entry.placement == null ? '' : String(entry.placement),
@@ -161,148 +180,14 @@ export function LiveLeaderboardPage() {
       if (prev && rows.some((row) => row.teamId === prev)) return prev;
       return rows[0]?.teamId ?? '';
     });
-  };
-
-  const loadTournament = async () => {
-    if (!id) return;
-    setTournamentLoading(true);
-    try {
-      const data = await tournamentsApi.detail(id);
-      setTournament(data);
-    } catch {
-      setTournament(null);
-    } finally {
-      setTournamentLoading(false);
-    }
-  };
-
-  const loadControl = async () => {
-    if (!id || !canManageLive) return;
-    setControlLoading(true);
-    try {
-      const data = await tournamentsApi.liveControl(id, 1);
-      applyControlData(data);
-    } catch (error) {
-      notify('warning', 'Unable to load live controls', error instanceof Error ? error.message : 'Request failed');
-    } finally {
-      setControlLoading(false);
-    }
-  };
+  }, [controlData]);
 
   useEffect(() => {
-    if (!id) return;
-
-    let active = true;
-
-    const run = async () => {
-      try {
-        const data = await tournamentsApi.detail(id);
-        if (active) setTournament(data);
-      } catch {
-        if (active) setTournament(null);
-      } finally {
-        if (active) setTournamentLoading(false);
-      }
-    };
-
-    setTournamentLoading(true);
-    run();
-
-    return () => {
-      active = false;
-    };
-  }, [id]);
-
-  useEffect(() => {
-    if (!id) return;
-    if (!isEnded) {
-      setPrizeDistribution(null);
-      return;
-    }
-
-    let active = true;
-
-    const run = async () => {
-      setPrizeDistributionLoading(true);
-      try {
-        const data = await tournamentsApi.prizeDistribution(id);
-        if (active) setPrizeDistribution(data);
-      } catch {
-        if (active) setPrizeDistribution(null);
-      } finally {
-        if (active) setPrizeDistributionLoading(false);
-      }
-    };
-
-    run();
-
-    return () => {
-      active = false;
-    };
-  }, [id, isEnded]);
-
-  useEffect(() => {
-    if (!id) return;
-
-    let active = true;
-    let intervalId: ReturnType<typeof setInterval> | null = null;
-
-    const run = async () => {
-      try {
-        const data = await tournamentsApi.killFeed(id);
-        if (active) setKillFeed(data);
-      } finally {
-        if (active) setKillFeedLoading(false);
-      }
-    };
-
-    if (!isPageVisible) {
-      return () => {
-        active = false;
-      };
-    }
-
-    setKillFeedLoading(true);
-    run();
-
-    if (isLive) {
-      intervalId = setInterval(run, LIVE_POLL_INTERVAL_MS);
-    }
-
-    return () => {
-      active = false;
-      if (intervalId) clearInterval(intervalId);
-    };
-  }, [id, isLive, isPageVisible]);
-
-  useEffect(() => {
-    if (!id || !canManageLive) {
-      setControlRows([]);
-      return;
-    }
-
-    let active = true;
-
-    const run = async () => {
-      try {
-        const data = await tournamentsApi.liveControl(id, 1);
-        if (active) applyControlData(data);
-      } catch (error) {
-        if (active) {
-          notify('warning', 'Unable to load live controls', error instanceof Error ? error.message : 'Request failed');
-        }
-      } finally {
-        if (active) setControlLoading(false);
-      }
-    };
-
-    setControlLoading(true);
-    run();
-
-    return () => {
-      active = false;
-    };
-  }, [id, canManageLive, notify]);
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => setIsPageVisible(document.visibilityState === 'visible');
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
 
   useEffect(() => {
     if (!isLive) {
@@ -360,7 +245,11 @@ export function LiveLeaderboardPage() {
         match_number: 1,
         entries: payloadEntries,
       });
-      await Promise.all([loadControl(), loadTournament()]);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['live-control', id] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.tournament(id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.leaderboard(id) }),
+      ]);
       notify('success', 'Standings updated', 'Points recalculated using placement + kill formula.');
     } catch (error) {
       notify('warning', 'Update failed', error instanceof Error ? error.message : 'Request failed');
@@ -386,12 +275,12 @@ export function LiveLeaderboardPage() {
 
     setAddingFeed(true);
     try {
-      const created = await tournamentsApi.addKillFeed(id, {
+      await tournamentsApi.addKillFeed(id, {
         attacker_team_id: selectedAttackerId,
         victim_team_name: victim,
         kills: parsedKills,
       });
-      setKillFeed((prev) => [created, ...prev].slice(0, 30));
+      queryClient.invalidateQueries({ queryKey: queryKeys.killFeed(id) });
       setVictimTeamName('');
       setNewKillCount('1');
       notify('success', 'Kill feed updated', 'New elimination event added.');
@@ -406,8 +295,8 @@ export function LiveLeaderboardPage() {
     if (!id) return;
     setUpdatingStatus(true);
     try {
-      const updated = await tournamentsApi.update(id, { status: 'ongoing' });
-      setTournament(updated);
+      await tournamentsApi.update(id, { status: 'ongoing' });
+      queryClient.invalidateQueries({ queryKey: queryKeys.tournament(id) });
       notify('success', 'Tournament is live', 'Live mode started.');
     } catch (error) {
       notify('warning', 'Unable to start live', error instanceof Error ? error.message : 'Request failed');
@@ -420,14 +309,11 @@ export function LiveLeaderboardPage() {
     if (!id) return;
     setUpdatingStatus(true);
     try {
-      const updated = await tournamentsApi.update(id, { status: 'completed' });
-      setTournament(updated);
-      try {
-        const distribution = await tournamentsApi.prizeDistribution(id);
-        setPrizeDistribution(distribution);
-      } catch {
-        setPrizeDistribution(null);
-      }
+      await tournamentsApi.update(id, { status: 'completed' });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.tournament(id) }),
+        queryClient.invalidateQueries({ queryKey: ['prize-distribution', id] }),
+      ]);
       notify('success', 'Tournament completed', 'Final standings locked and prize distribution generated.');
     } catch (error) {
       notify('warning', 'Unable to complete tournament', error instanceof Error ? error.message : 'Request failed');
@@ -677,7 +563,12 @@ export function LiveLeaderboardPage() {
                 <h2 className="font-display text-lg font-bold text-white">{isLive ? 'Live Standings' : 'Standings'}</h2>
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-slate-500">{entries.length} teams</span>
-                  {isLive && <RefreshCw size={14} className="text-slate-500 animate-spin-slow" />}
+                  {isLive && (
+                    wsConnected
+                      ? <span className="flex items-center gap-1 text-2xs text-success-400"><Wifi size={12} />Live</span>
+                      : <span className="flex items-center gap-1 text-2xs text-slate-500"><WifiOff size={12} />Polling</span>
+                  )}
+                  {isLive && !wsConnected && <RefreshCw size={14} className="text-slate-500 animate-spin-slow" />}
                 </div>
               </div>
 
@@ -721,54 +612,105 @@ export function LiveLeaderboardPage() {
                           </td>
                         </tr>
                         )
-                    : entries.map((entry, i) => {
-                        const topBadge = entry.rank <= 3 ? getTopPositionBadge(entry.rank) : null;
-                        return (
-                          <tr
-                            key={entry.teamId}
-                            className={`
-                              border-b border-arena-border/50 last:border-0 transition-colors duration-300 motion-reduce:transition-none
-                              ${entry.flash ? 'score-flash' : ''}
-                              ${i === 0 ? 'bg-gold-500/5' : i === 1 ? 'bg-slate-300/3' : ''}
-                              hover:bg-arena-hover
-                            `}
-                          >
-                            <td className="px-5 py-3.5">
-                              <span className={`text-base font-bold font-display ${getRankStyle(entry.rank)}`}>
-                                {entry.rank}
-                              </span>
-                            </td>
-                            <td className="px-3 py-3.5">
-                              <div className="flex items-center gap-3">
-                                <div className={`arena-team-badge${getBadgeTone(entry.rank)}`}>
-                                  {getTeamCode(entry.teamName)}
-                                </div>
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className={`font-semibold ${i < 3 ? 'text-white' : 'text-slate-300'}`}>
-                                    {entry.teamName}
-                                  </span>
-                                  {topBadge && (
-                                    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-2xs font-semibold ${topBadge.className}`}>
-                                      {topBadge.label}
-                                    </span>
-                                  )}
-                                  {entry.change === 'up' && <TrendingUp size={12} className="text-success-400 flex-shrink-0" />}
-                                  {entry.change === 'down' && <TrendingDown size={12} className="text-danger-400 flex-shrink-0" />}
-                                  {entry.change === 'same' && <Minus size={12} className="text-slate-600 flex-shrink-0" />}
-                                </div>
-                              </div>
-                            </td>
-                            <td className="px-3 py-3.5 text-right"><span className="text-sm font-bold text-danger-400">{entry.kills}</span></td>
-                            <td className="px-3 py-3.5 text-right text-sm text-slate-400">{entry.placementPts}</td>
-                            <td className="px-3 py-3.5 text-right text-sm text-slate-400">{entry.killPts}</td>
-                            <td className="px-5 py-3.5 text-right">
-                              <span className={`text-base font-bold font-display ${i === 0 ? 'text-gold-400' : 'text-white'}`}>
-                                {entry.total}
-                              </span>
-                            </td>
-                          </tr>
-                        );
-                      })}
+                    : (
+                        <AnimatePresence initial={false}>
+                          {entries.map((entry, i) => {
+                            const topBadge = entry.rank <= 3 ? getTopPositionBadge(entry.rank) : null;
+                            return (
+                              <motion.tr
+                                key={entry.teamId}
+                                layout
+                                layoutId={entry.teamId}
+                                initial={{ opacity: 0, y: -8 }}
+                                animate={{
+                                  opacity: 1,
+                                  y: 0,
+                                  backgroundColor: entry.flash
+                                    ? ['rgba(34,197,94,0.15)', 'rgba(34,197,94,0)', 'rgba(0,0,0,0)']
+                                    : undefined,
+                                }}
+                                exit={{ opacity: 0 }}
+                                transition={{ duration: 0.35, layout: { duration: 0.4, type: 'spring', bounce: 0.15 } }}
+                                className={`
+                                  border-b border-arena-border/50 last:border-0
+                                  ${i === 0 ? 'bg-gold-500/5' : ''}
+                                  hover:bg-arena-hover
+                                `}
+                              >
+                                <td className="px-5 py-3.5">
+                                  <motion.span
+                                    key={`rank-${entry.teamId}-${entry.rank}`}
+                                    initial={{ scale: 1.4, color: '#22c55e' }}
+                                    animate={{ scale: 1, color: 'inherit' }}
+                                    transition={{ duration: 0.4 }}
+                                    className={`text-base font-bold font-display ${getRankStyle(entry.rank)}`}
+                                  >
+                                    {entry.rank}
+                                  </motion.span>
+                                </td>
+                                <td className="px-3 py-3.5">
+                                  <div className="flex items-center gap-3">
+                                    <div className={`arena-team-badge${getBadgeTone(entry.rank)}`}>
+                                      {getTeamCode(entry.teamName)}
+                                    </div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <span className={`font-semibold ${i < 3 ? 'text-white' : 'text-slate-300'}`}>
+                                        {entry.teamName}
+                                      </span>
+                                      {topBadge && (
+                                        <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-2xs font-semibold ${topBadge.className}`}>
+                                          {topBadge.label}
+                                        </span>
+                                      )}
+                                      <AnimatePresence mode="wait">
+                                        {entry.change === 'up' && (
+                                          <motion.span key="up" initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
+                                            <TrendingUp size={12} className="text-success-400 flex-shrink-0" />
+                                          </motion.span>
+                                        )}
+                                        {entry.change === 'down' && (
+                                          <motion.span key="down" initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
+                                            <TrendingDown size={12} className="text-danger-400 flex-shrink-0" />
+                                          </motion.span>
+                                        )}
+                                        {entry.change === 'same' && (
+                                          <motion.span key="same" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+                                            <Minus size={12} className="text-slate-600 flex-shrink-0" />
+                                          </motion.span>
+                                        )}
+                                      </AnimatePresence>
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="px-3 py-3.5 text-right">
+                                  <motion.span
+                                    key={`kills-${entry.teamId}-${entry.kills}`}
+                                    initial={{ scale: 1.3 }}
+                                    animate={{ scale: 1 }}
+                                    transition={{ duration: 0.3 }}
+                                    className="text-sm font-bold text-danger-400"
+                                  >
+                                    {entry.kills}
+                                  </motion.span>
+                                </td>
+                                <td className="px-3 py-3.5 text-right text-sm text-slate-400">{entry.placementPts}</td>
+                                <td className="px-3 py-3.5 text-right text-sm text-slate-400">{entry.killPts}</td>
+                                <td className="px-5 py-3.5 text-right">
+                                  <motion.span
+                                    key={`total-${entry.teamId}-${entry.total}`}
+                                    initial={{ scale: 1.25, color: '#22c55e' }}
+                                    animate={{ scale: 1, color: i === 0 ? '#eab308' : '#fff' }}
+                                    transition={{ duration: 0.4 }}
+                                    className="text-base font-bold font-display"
+                                  >
+                                    {entry.total}
+                                  </motion.span>
+                                </td>
+                              </motion.tr>
+                            );
+                          })}
+                        </AnimatePresence>
+                      )}
                 </tbody>
               </table>
             </div>

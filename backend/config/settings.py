@@ -17,6 +17,16 @@ def env_bool(name: str, default: bool = False) -> bool:
     return raw.lower() in {"1", "true", "yes", "on"}
 
 
+def env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 SECRET_KEY = os.getenv(
     "DJANGO_SECRET_KEY",
     "change-me-in-production-change-me-in-production",
@@ -37,6 +47,7 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
+    "django.contrib.postgres",
     "corsheaders",
     "rest_framework",
     "rest_framework_simplejwt",
@@ -60,6 +71,8 @@ else:
     INSTALLED_APPS.append("channels")
 
 MIDDLEWARE = [
+    "config.middleware.ServerPushMiddleware",
+    "config.middleware.RequestObservabilityMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -185,6 +198,9 @@ BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "http://localhost:8000").rstrip
 REGISTRATION_OTP_EXPIRY_MINUTES = int(os.getenv("REGISTRATION_OTP_EXPIRY_MINUTES", "10"))
 PASSWORD_RESET_TOKEN_EXPIRY_MINUTES = int(os.getenv("PASSWORD_RESET_TOKEN_EXPIRY_MINUTES", "30"))
 TOURNAMENT_REMINDER_LEAD_HOURS = [24, 1]
+MATCH_DEFAULT_DURATION_MINUTES = env_int("MATCH_DEFAULT_DURATION_MINUTES", 50)
+REFERRAL_MAX_PER_IP_24H = env_int("REFERRAL_MAX_PER_IP_24H", 12)
+REFERRAL_MAX_PER_DEVICE_24H = env_int("REFERRAL_MAX_PER_DEVICE_24H", 5)
 
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SESSION_COOKIE_SECURE = env_bool("DJANGO_SESSION_COOKIE_SECURE", not DEBUG)
@@ -232,8 +248,17 @@ PAYMENT_INVOICE_PREFIX = os.getenv("PAYMENT_INVOICE_PREFIX", "INV").strip() or "
 IMAGEKIT_PRIVATE_KEY = os.getenv("IMAGEKIT_PRIVATE_KEY", "").strip()
 IMAGEKIT_URL_ENDPOINT = os.getenv("IMAGEKIT_URL_ENDPOINT", "").strip().rstrip("/")
 IMAGEKIT_UPLOAD_BASE_FOLDER = os.getenv("IMAGEKIT_UPLOAD_BASE_FOLDER", "/arenadinner").strip() or "/arenadinner"
+GOOGLE_OAUTH_CLIENT_IDS = [
+    client_id.strip()
+    for client_id in os.getenv(
+        "GOOGLE_OAUTH_CLIENT_IDS",
+        os.getenv("GOOGLE_OAUTH_CLIENT_ID", ""),
+    ).split(",")
+    if client_id.strip()
+]
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0").strip()
+OBS_SLOW_REQUEST_MS = env_int("OBS_SLOW_REQUEST_MS", 800)
 ASYNC_DB_ENABLED = env_bool("ASYNC_DB_ENABLED", False)
 ASYNC_DB_POOL_MIN_SIZE = int(os.getenv("ASYNC_DB_POOL_MIN_SIZE", "1"))
 ASYNC_DB_POOL_MAX_SIZE = int(os.getenv("ASYNC_DB_POOL_MAX_SIZE", "10"))
@@ -262,6 +287,18 @@ CELERY_BEAT_SCHEDULE = {
     },
     "support-notify-sla-breaches": {
         "task": "support.tasks.notify_sla_breach_support_tickets",
+        "schedule": timedelta(minutes=10),
+    },
+    "dashboards-refresh-recent-daily-finance-summaries": {
+        "task": "dashboards.refresh_recent_daily_finance_summaries",
+        "schedule": timedelta(minutes=30),
+    },
+    "tournaments-process-match-schedule-reminders": {
+        "task": "tournaments.process_match_schedule_reminders",
+        "schedule": timedelta(minutes=5),
+    },
+    "tournaments-mark-overdue-open": {
+        "task": "tournaments.mark_overdue_open_tournaments",
         "schedule": timedelta(minutes=10),
     },
 }

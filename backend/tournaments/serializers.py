@@ -4,11 +4,13 @@ from accounts.serializers import ProfileSerializer
 
 from .models import (
     KillFeedEvent,
+    MatchSchedule,
     MatchResult,
     Notification,
     PrizeDistribution,
     PrizeDistributionEntry,
     Team,
+    ScoreEvent,
     Tournament,
     WithdrawalRequest,
 )
@@ -101,6 +103,30 @@ class MatchResultSerializer(serializers.ModelSerializer):
         ]
 
 
+class MatchScheduleSerializer(serializers.ModelSerializer):
+    tournament_id = serializers.UUIDField(read_only=True)
+    match_id = serializers.UUIDField(read_only=True)
+    match_number = serializers.IntegerField(source="match.match_number", read_only=True)
+    match_status = serializers.CharField(source="match.status", read_only=True)
+
+    class Meta:
+        model = MatchSchedule
+        fields = [
+            "id",
+            "tournament_id",
+            "match_id",
+            "match_number",
+            "match_status",
+            "scheduled_at",
+            "scheduled_end_at",
+            "reminder_sent_24h",
+            "reminder_sent_1h",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
 class KillFeedEventSerializer(serializers.ModelSerializer):
     tournament_id = serializers.UUIDField(read_only=True)
     attacker_team_id = serializers.UUIDField(read_only=True)
@@ -182,6 +208,33 @@ class PrizeDistributionSerializer(serializers.ModelSerializer):
             "created_at",
             "credited_at",
             "entries",
+        ]
+        read_only_fields = fields
+
+
+class ScoreEventSerializer(serializers.ModelSerializer):
+    tournament_id = serializers.UUIDField(read_only=True)
+    match_id = serializers.UUIDField(read_only=True)
+    team_id = serializers.UUIDField(read_only=True)
+    team_name = serializers.CharField(source="team.name", read_only=True)
+    created_by_id = serializers.UUIDField(read_only=True, allow_null=True)
+
+    class Meta:
+        model = ScoreEvent
+        fields = [
+            "id",
+            "tournament_id",
+            "match_id",
+            "team_id",
+            "team_name",
+            "placement",
+            "kills",
+            "placement_points",
+            "kill_points",
+            "total_points",
+            "version",
+            "created_by_id",
+            "created_at",
         ]
         read_only_fields = fields
 

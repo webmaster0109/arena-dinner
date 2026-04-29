@@ -296,15 +296,21 @@ class SupportTicketCreateSerializer(serializers.Serializer):
             note="Ticket created",
         )
 
-        for attachment in validated_data.get("attachments", []):
-            TicketAttachment.objects.create(
-                ticket=ticket,
-                message=initial_message,
-                uploaded_by=user,
-                file_url=attachment["file_url"],
-                file_name=attachment["file_name"],
-                content_type=attachment["content_type"],
-                size_bytes=attachment["size_bytes"],
+        attachments = validated_data.get("attachments", [])
+        if attachments:
+            TicketAttachment.objects.bulk_create(
+                [
+                    TicketAttachment(
+                        ticket=ticket,
+                        message=initial_message,
+                        uploaded_by=user,
+                        file_url=attachment["file_url"],
+                        file_name=attachment["file_name"],
+                        content_type=attachment["content_type"],
+                        size_bytes=attachment["size_bytes"],
+                    )
+                    for attachment in attachments
+                ]
             )
 
         return ticket
@@ -337,15 +343,21 @@ class TicketMessageCreateSerializer(serializers.Serializer):
             is_internal=False,
         )
 
-        for attachment in validated_data.get("attachments", []):
-            TicketAttachment.objects.create(
-                ticket=ticket,
-                message=message,
-                uploaded_by=user,
-                file_url=attachment["file_url"],
-                file_name=attachment["file_name"],
-                content_type=attachment["content_type"],
-                size_bytes=attachment["size_bytes"],
+        attachments = validated_data.get("attachments", [])
+        if attachments:
+            TicketAttachment.objects.bulk_create(
+                [
+                    TicketAttachment(
+                        ticket=ticket,
+                        message=message,
+                        uploaded_by=user,
+                        file_url=attachment["file_url"],
+                        file_name=attachment["file_name"],
+                        content_type=attachment["content_type"],
+                        size_bytes=attachment["size_bytes"],
+                    )
+                    for attachment in attachments
+                ]
             )
 
         if sender_role == TicketMessage.SenderRole.PLAYER:

@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
 
 from django.core.management.base import BaseCommand
 from django.db import transaction as db_transaction
 from django.utils import timezone
 
-from accounts.models import User
+from accounts.services.wallet_service import credit_wallet, debit_wallet
 from tournaments.models import Transaction
 
 
@@ -105,7 +104,7 @@ class Command(BaseCommand):
     def _apply_repair(self, tx_ids: list[str]) -> tuple[int, int, int]:
         repaired_txs = 0
         wallet_delta = 0
-        user_deltas: dict[str, int] = defaultdict(int)
+        adjusted_users: set[str] = set()
         repaired_at = timezone.now().isoformat()
 
         with db_transaction.atomic():
@@ -149,18 +148,29 @@ class Command(BaseCommand):
                 repaired_txs += 1
 
                 if tx.status == Transaction.Status.SUCCESS and delta != 0:
-                    user_deltas[str(tx.user_id)] += delta
                     wallet_delta += delta
+                    if delta > 0:
+                        credit_wallet(
+                            user_id=tx.user_id,
+                            amount=delta,
+                            bucket="deposit",
+                            idempotency_key=f"wallet_topup_repair_v1:{tx.id}",
+                            external_reference=str(tx.id),
+                            source_model="Transaction",
+                            source_id=str(tx.id),
+                            metadata={"repair_name": "wallet_topup_repair_v1", "ran_at": repaired_at},
+                        )
+                    else:
+                        debit_wallet(
+                            user_id=tx.user_id,
+                            amount=abs(delta),
+                            bucket="deposit",
+                            idempotency_key=f"wallet_topup_repair_v1:{tx.id}",
+                            external_reference=str(tx.id),
+                            source_model="Transaction",
+                            source_id=str(tx.id),
+                            metadata={"repair_name": "wallet_topup_repair_v1", "ran_at": repaired_at},
+                        )
+                    adjusted_users.add(str(tx.user_id))
 
-            if user_deltas:
-                users = User.objects.select_for_update().filter(id__in=list(user_deltas.keys()))
-                for user in users:
-                    delta = int(user_deltas.get(str(user.id), 0))
-                    if delta == 0:
-                        continue
-                    user.deposit_balance = int(user.deposit_balance or 0) + delta
-                    user.wallet_balance = int(user.deposit_balance or 0) + int(user.winning_balance or 0)
-                    user.save(update_fields=["deposit_balance", "wallet_balance", "updated_at"])
-
-        return repaired_txs, len(user_deltas), wallet_delta
-
+        return repaired_txs, len(adjusted_users), wallet_delta

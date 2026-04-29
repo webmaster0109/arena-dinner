@@ -4,8 +4,11 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from django.conf import settings
+from config.rate_limits import hit_rate_limit, reject_response_for_rule
 
+from .security import get_client_ip
 from .serializers import (
+    GoogleAuthSerializer,
     LoginSerializer,
     PasswordResetConfirmSerializer,
     PasswordResetRequestSerializer,
@@ -21,7 +24,12 @@ class RegisterView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        serializer = RegisterSerializer(data=request.data)
+        ip = get_client_ip(request) or "unknown"
+        allowed, retry_after = hit_rate_limit("register", ip)
+        if not allowed:
+            return reject_response_for_rule("register", retry_after)
+
+        serializer = RegisterSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
         return Response(
@@ -38,6 +46,13 @@ class RegisterRequestOtpView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
+        otp_target = str(request.data.get("phone_number") or "").strip()
+        if not otp_target:
+            otp_target = str(request.data.get("email") or "").strip().lower()
+        allowed, retry_after = hit_rate_limit("otp_send", otp_target or "unknown")
+        if not allowed:
+            return reject_response_for_rule("otp_send", retry_after)
+
         serializer = RegisterOtpRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer.save()
@@ -54,7 +69,12 @@ class RegisterVerifyOtpView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def post(self, request):
-        serializer = RegisterOtpVerifySerializer(data=request.data)
+        otp_session = str(request.data.get("email") or "").strip().lower()
+        allowed, retry_after = hit_rate_limit("otp_verify", otp_session or "unknown")
+        if not allowed:
+            return reject_response_for_rule("otp_verify", retry_after)
+
+        serializer = RegisterOtpVerifySerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
         return Response(
@@ -89,6 +109,25 @@ class PasswordResetConfirmView(APIView):
 
 class LoginView(TokenObtainPairView):
     serializer_class = LoginSerializer
+
+    def post(self, request, *args, **kwargs):
+        login_identifier = str(request.data.get("email") or request.data.get("username") or "").strip().lower()
+        if not login_identifier:
+            login_identifier = get_client_ip(request) or "unknown"
+        allowed, retry_after = hit_rate_limit("login", login_identifier)
+        if not allowed:
+            return reject_response_for_rule("login", retry_after)
+        return super().post(request, *args, **kwargs)
+
+
+class GoogleAuthView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = GoogleAuthSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class RefreshView(TokenRefreshView):

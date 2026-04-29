@@ -48,67 +48,85 @@ def send_support_ticket_update_email_task(*, ticket_id: str, to_user_id: str, su
 @shared_task
 def auto_close_inactive_support_tickets():
     cutoff = timezone.now() - timedelta(days=7)
-    queryset = SupportTicket.objects.filter(
-        status__in=[SupportTicket.Status.OPEN, SupportTicket.Status.IN_REVIEW, SupportTicket.Status.RESOLVED],
-        last_player_reply_at__isnull=False,
-        last_player_reply_at__lt=cutoff,
+    tickets = list(
+        SupportTicket.objects.filter(
+            status__in=[SupportTicket.Status.OPEN, SupportTicket.Status.IN_REVIEW, SupportTicket.Status.RESOLVED],
+            last_player_reply_at__isnull=False,
+            last_player_reply_at__lt=cutoff,
+        ).only("id", "status", "user_id", "ticket_number", "closed_at", "updated_at")
     )
-
-    closed_count = 0
     now = timezone.now()
-    for ticket in queryset.iterator():
+    if not tickets:
+        return 0
+
+    events: list[TicketStatusEvent] = []
+    notifications: list[Notification] = []
+    for ticket in tickets:
         previous_status = ticket.status
         ticket.status = SupportTicket.Status.CLOSED
         ticket.closed_at = now
-        ticket.save(update_fields=["status", "closed_at", "updated_at"])
-        TicketStatusEvent.objects.create(
-            ticket=ticket,
-            from_status=previous_status,
-            to_status=SupportTicket.Status.CLOSED,
-            changed_by=None,
-            note="Auto-closed after 7 days without player response.",
+        ticket.updated_at = now
+        events.append(
+            TicketStatusEvent(
+                ticket_id=ticket.id,
+                from_status=previous_status,
+                to_status=SupportTicket.Status.CLOSED,
+                changed_by=None,
+                note="Auto-closed after 7 days without player response.",
+            )
         )
-        Notification.objects.create(
-            user=ticket.user,
-            type=Notification.Kind.INFO,
-            title=f"Ticket {ticket.ticket_number} auto-closed",
-            message="Ticket closed due to inactivity. You can create a new ticket if the issue persists.",
+        notifications.append(
+            Notification(
+                user_id=ticket.user_id,
+                type=Notification.Kind.INFO,
+                title=f"Ticket {ticket.ticket_number} auto-closed",
+                message="Ticket closed due to inactivity. You can create a new ticket if the issue persists.",
+            )
         )
-        closed_count += 1
 
-    return closed_count
+    SupportTicket.objects.bulk_update(tickets, ["status", "closed_at", "updated_at"])
+    TicketStatusEvent.objects.bulk_create(events)
+    Notification.objects.bulk_create(notifications)
+    return len(tickets)
 
 
 @shared_task
 def notify_sla_breach_support_tickets():
     now = timezone.now()
-    overdue = SupportTicket.objects.filter(
-        status__in=[SupportTicket.Status.OPEN, SupportTicket.Status.IN_REVIEW],
-        sla_due_at__lt=now,
-        sla_breach_notified_at__isnull=True,
-    ).select_related("user", "assigned_agent")
+    overdue = list(
+        SupportTicket.objects.filter(
+            status__in=[SupportTicket.Status.OPEN, SupportTicket.Status.IN_REVIEW],
+            sla_due_at__lt=now,
+            sla_breach_notified_at__isnull=True,
+        ).select_related("assigned_agent")
+    )
+    if not overdue:
+        return 0
 
-    count = 0
-    for ticket in overdue.iterator():
+    admin_ids = list(get_user_model().objects.filter(role="admin").values_list("id", flat=True))
+
+    notifications: list[Notification] = []
+    for ticket in overdue:
         ticket.sla_breach_notified_at = now
-        ticket.save(update_fields=["sla_breach_notified_at", "updated_at"])
+        ticket.updated_at = now
 
-        recipients = []
+        recipient_ids: set = set()
         if ticket.assigned_agent_id:
-            recipients.append(ticket.assigned_agent)
-        recipients.extend(get_user_model().objects.filter(role="admin").exclude(id=ticket.assigned_agent_id))
-        notifications = [
-            Notification(
-                user=recipient,
-                type=Notification.Kind.WARNING,
-                title=f"SLA breached: {ticket.ticket_number}",
-                message=f"Ticket exceeded SLA window ({ticket.get_category_display()}).",
+            recipient_ids.add(ticket.assigned_agent_id)
+        recipient_ids.update(uid for uid in admin_ids if uid != ticket.assigned_agent_id)
+
+        for recipient_id in recipient_ids:
+            notifications.append(
+                Notification(
+                    user_id=recipient_id,
+                    type=Notification.Kind.WARNING,
+                    title=f"SLA breached: {ticket.ticket_number}",
+                    message=f"Ticket exceeded SLA window ({ticket.get_category_display()}).",
+                )
             )
-            for recipient in recipients
-        ]
-        if notifications:
-            Notification.objects.bulk_create(notifications)
 
-        count += 1
+    SupportTicket.objects.bulk_update(overdue, ["sla_breach_notified_at", "updated_at"])
+    if notifications:
+        Notification.objects.bulk_create(notifications)
 
-    return count
+    return len(overdue)

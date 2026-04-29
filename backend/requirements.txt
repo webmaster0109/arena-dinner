@@ -18,3 +18,5 @@ reportlab==4.2.2
 django-extensions
 werkzeug
 pyOpenSSL
+msgpack==1.1.0
+google-auth==2.38.0

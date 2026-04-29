@@ -1,6 +1,8 @@
 import uuid
 
 from django.conf import settings
+from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.search import SearchVectorField
 from django.db import models
 
 
@@ -83,10 +85,17 @@ class Team(models.Model):
     logo_url = models.URLField(blank=True, null=True)
     captain = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="captained_teams")
     tournament = models.ForeignKey(Tournament, on_delete=models.SET_NULL, null=True, blank=True, related_name="teams")
+    search_vector = SearchVectorField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["name"]
+        indexes = [
+            GinIndex(fields=["search_vector"], name="team_search_vector_gin_idx"),
+            models.Index(fields=["captain", "-created_at"], name="team_captain_created_idx"),
+            models.Index(fields=["tournament", "name"], name="team_tournament_name_idx"),
+            GinIndex(fields=["name"], name="team_name_trgm_idx", opclasses=["gin_trgm_ops"]),
+        ]
 
     def __str__(self):
         return self.name
@@ -241,6 +250,36 @@ class Match(models.Model):
         ]
 
 
+class MatchSchedule(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tournament = models.ForeignKey(Tournament, on_delete=models.CASCADE, related_name="match_schedules")
+    match = models.OneToOneField(Match, on_delete=models.CASCADE, related_name="schedule")
+    scheduled_at = models.DateTimeField(db_index=True)
+    scheduled_end_at = models.DateTimeField(blank=True, null=True)
+    reminder_sent_24h = models.BooleanField(default=False)
+    reminder_sent_1h = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["scheduled_at", "match__match_number"]
+        indexes = [
+            models.Index(fields=["scheduled_at"], name="ms_sched_at_idx"),
+            models.Index(fields=["tournament", "scheduled_at"], name="ms_tour_sched_idx"),
+            models.Index(fields=["reminder_sent_24h", "scheduled_at"], name="ms_r24_sched_idx"),
+            models.Index(fields=["reminder_sent_1h", "scheduled_at"], name="ms_r1_sched_idx"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(scheduled_end_at__isnull=True) | models.Q(scheduled_end_at__gt=models.F("scheduled_at")),
+                name="ms_end_after_start_chk",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.tournament_id}:{self.match_id}@{self.scheduled_at.isoformat()}"
+
+
 class MatchResult(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     match = models.ForeignKey(Match, on_delete=models.CASCADE, related_name="results")
@@ -255,6 +294,34 @@ class MatchResult(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["match", "team"], name="unique_match_team_result"),
+        ]
+
+
+class ScoreEvent(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tournament = models.ForeignKey(Tournament, on_delete=models.CASCADE, related_name="score_events")
+    match = models.ForeignKey(Match, on_delete=models.CASCADE, related_name="score_events")
+    team = models.ForeignKey(Team, on_delete=models.CASCADE, related_name="score_events")
+    placement = models.PositiveIntegerField(null=True, blank=True)
+    kills = models.PositiveIntegerField(default=0)
+    placement_points = models.IntegerField(default=0)
+    kill_points = models.IntegerField(default=0)
+    total_points = models.IntegerField(default=0)
+    version = models.PositiveIntegerField()
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_score_events",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["tournament", "match", "version"], name="scoreevent_tm_ver_idx"),
+            models.Index(fields=["team", "-created_at"], name="scoreevent_team_time_idx"),
         ]
 
 

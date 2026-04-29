@@ -79,3 +79,97 @@ class CaptaincyRequest(models.Model):
 
     def __str__(self):
         return f"{self.user_id}:{self.requested_team_name}:{self.status}"
+
+
+class PlayerDashboardSnapshot(models.Model):
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="player_dashboard_snapshot",
+    )
+    active_registrations = models.IntegerField(default=0)
+    team_members = models.IntegerField(default=0)
+    wallet_balance = models.IntegerField(default=0)
+    deposit_balance = models.IntegerField(default=0)
+    winning_balance = models.IntegerField(default=0)
+    total_earnings = models.IntegerField(default=0)
+    payload = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+
+class OrganizerDashboardSnapshot(models.Model):
+    organizer = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="organizer_dashboard_snapshot",
+    )
+    total_entries_collected = models.IntegerField(default=0)
+    prizes_distributed = models.IntegerField(default=0)
+    net_revenue = models.IntegerField(default=0)
+    active_tournaments = models.IntegerField(default=0)
+    payload = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+
+class AdminFinanceSnapshot(models.Model):
+    scope = models.CharField(max_length=32, unique=True, default="global")
+    platform_revenue = models.IntegerField(default=0)
+    entry_fees = models.IntegerField(default=0)
+    deposits = models.IntegerField(default=0)
+    prize_payouts = models.IntegerField(default=0)
+    withdrawals = models.IntegerField(default=0)
+    refunds = models.IntegerField(default=0)
+    referral_bonuses = models.IntegerField(default=0)
+    organizer_collections = models.IntegerField(default=0)
+    wallet_debits = models.IntegerField(default=0)
+    total_count = models.IntegerField(default=0)
+    pending_count = models.IntegerField(default=0)
+    failed_count = models.IntegerField(default=0)
+    success_count = models.IntegerField(default=0)
+    payload = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+
+class TournamentLeaderboardSnapshot(models.Model):
+    tournament = models.OneToOneField(
+        "tournaments.Tournament",
+        on_delete=models.CASCADE,
+        related_name="leaderboard_snapshot",
+    )
+    total_rows = models.IntegerField(default=0)
+    payload = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+
+
+class DailyFinanceSummary(models.Model):
+    date = models.DateField(unique=True)
+    deposits = models.IntegerField(default=0)
+    entry_fees = models.IntegerField(default=0)
+    prize_payouts = models.IntegerField(default=0)
+    withdrawals = models.IntegerField(default=0)
+    refunds = models.IntegerField(default=0)
+    platform_revenue = models.IntegerField(default=0)
+    total_count = models.IntegerField(default=0)
+    pending_count = models.IntegerField(default=0)
+    failed_count = models.IntegerField(default=0)
+    success_count = models.IntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-date"]
+
+    def __str__(self):
+        return f"{self.date.isoformat()} revenue={self.platform_revenue}"

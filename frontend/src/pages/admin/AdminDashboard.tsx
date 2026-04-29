@@ -17,6 +17,7 @@ import { SkeletonStatCard, SkeletonTableRows } from '../../components/ui/Skeleto
 import {
   dashboardsApi,
   type AdminDashboardData,
+  type AdminObservabilitySnapshot,
   type AdminOrganizerOption,
   type AdminTenantRecord,
 } from '../../lib/api';
@@ -40,6 +41,8 @@ export function AdminDashboard() {
   const [organizers, setOrganizers] = useState<AdminOrganizerOption[]>([]);
   const [showTenantForm, setShowTenantForm] = useState(false);
   const [creatingTenant, setCreatingTenant] = useState(false);
+  const [observability, setObservability] = useState<AdminObservabilitySnapshot | null>(null);
+  const [observabilityLoading, setObservabilityLoading] = useState(true);
   const [tenantForm, setTenantForm] = useState({
     owner_id: '',
     name: '',
@@ -66,6 +69,32 @@ export function AdminDashboard() {
     load();
     return () => {
       active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadObservability = async () => {
+      try {
+        const snapshot = await dashboardsApi.adminObservability();
+        if (active) {
+          setObservability(snapshot);
+        }
+      } catch {
+        if (active) {
+          setObservability(null);
+        }
+      } finally {
+        if (active) {
+          setObservabilityLoading(false);
+        }
+      }
+    };
+    loadObservability();
+    const timer = window.setInterval(loadObservability, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
     };
   }, []);
 
@@ -124,6 +153,13 @@ export function AdminDashboard() {
       }))
     : tenants;
   const systemStatus = data?.system_status ?? [];
+  const obsCounters = observability?.counters ?? {};
+  const obsGauges = observability?.gauges ?? {};
+  const lbCount = Number(obsCounters.leaderboard_rebuild_total ?? 0);
+  const lbMsTotal = Number(obsCounters.leaderboard_rebuild_ms_total ?? 0);
+  const avgLeaderboardMs = lbCount > 0 ? Math.round(lbMsTotal / lbCount) : 0;
+  const totalQueueDepth = Object.values(observability?.celery_queue_length ?? {}).reduce((acc, value) => acc + Number(value || 0), 0);
+  const topSlowEndpoint = observability?.slow_endpoints?.[0] ?? null;
 
   const updateTenantForm = (key: keyof typeof tenantForm, value: string | boolean) => {
     setTenantForm((prev) => ({ ...prev, [key]: value }));
@@ -486,6 +522,70 @@ export function AdminDashboard() {
                     </div>
                   </div>
                 ))}
+              </CardBody>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <Eye size={18} className="text-gold-400" />
+                  <h3 className="font-display font-bold text-white">Observability</h3>
+                </div>
+              </CardHeader>
+              <CardBody className="space-y-2.5 pt-0">
+                {observabilityLoading ? (
+                  <p className="text-sm text-slate-400">Loading metrics...</p>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Slow requests</span>
+                      <span className="text-xs font-semibold text-warning-300">{Number(obsCounters.slow_requests_total ?? 0)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Failed payments</span>
+                      <span className="text-xs font-semibold text-danger-300">{Number(obsCounters.failed_payments_total ?? 0)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Duplicate webhooks</span>
+                      <span className="text-xs font-semibold text-warning-300">{Number(obsCounters.duplicate_webhooks_total ?? 0)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Wallet mismatches</span>
+                      <span className="text-xs font-semibold text-danger-300">{Number(obsCounters.wallet_mismatch_total ?? 0)}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Leaderboard rebuild avg</span>
+                      <span className="text-xs font-semibold text-cyan-300">{avgLeaderboardMs} ms</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Queue depth</span>
+                      <span className="text-xs font-semibold text-cyan-300">{totalQueueDepth}</span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">WebSocket connections</span>
+                      <span className="text-xs font-semibold text-cyan-300">
+                        {Math.max(0, Math.round(Number(obsGauges.ws_connections_total ?? 0)))}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Redis memory</span>
+                      <span className="text-xs font-semibold text-slate-200">
+                        {observability?.redis_memory?.used_memory_human || 'n/a'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm text-slate-300">Postgres slow queries</span>
+                      <span className="text-xs font-semibold text-warning-300">
+                        {Number(observability?.postgres_slow_queries?.count ?? 0)}
+                      </span>
+                    </div>
+                    {topSlowEndpoint ? (
+                      <p className="text-2xs text-slate-500 pt-1">
+                        Slowest recent: {topSlowEndpoint.endpoint} ({topSlowEndpoint.response_time_ms} ms)
+                      </p>
+                    ) : null}
+                  </>
+                )}
               </CardBody>
             </Card>
           </div>

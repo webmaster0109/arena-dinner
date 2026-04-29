@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import CaptaincyRequest, PlatformSetting
+from .models import CaptaincyRequest, DailyFinanceSummary, PlatformSetting
 
 
 @admin.register(PlatformSetting)
@@ -34,3 +34,19 @@ class CaptaincyRequestAdmin(admin.ModelAdmin):
     )
     list_filter = ("status", "created_at")
     search_fields = ("user__username", "user__email", "requested_team_name", "requested_team_tag")
+
+
+@admin.register(DailyFinanceSummary)
+class DailyFinanceSummaryAdmin(admin.ModelAdmin):
+    list_display = (
+        "date",
+        "deposits",
+        "entry_fees",
+        "prize_payouts",
+        "withdrawals",
+        "refunds",
+        "platform_revenue",
+        "updated_at",
+    )
+    list_filter = ("date",)
+    ordering = ("-date",)

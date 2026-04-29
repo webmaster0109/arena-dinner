@@ -11,6 +11,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db.models import Q
 from django.utils.text import slugify
 from imagekitio import ImageKit
+from config.rate_limits import hit_rate_limit, reject_response_for_rule
 from rest_framework import permissions, status
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -146,6 +147,9 @@ class SupportTicketListCreateView(APIView):
                 {"detail": "Only player accounts can raise support tickets from this endpoint."},
                 status=status.HTTP_403_FORBIDDEN,
             )
+        allowed, retry_after = hit_rate_limit("support_ticket_create", str(request.user.id))
+        if not allowed:
+            return reject_response_for_rule("support_ticket_create", retry_after)
         serializer = SupportTicketCreateSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         ticket = serializer.save()
