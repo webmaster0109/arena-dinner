@@ -952,6 +952,7 @@ export function LandingPage() {
                 <Link to="/terms">Terms</Link>
                 <Link to="/privacy">Privacy</Link>
                 <Link to="/fair-play">Fair Play</Link>
+                <Link to="/login">Admin</Link>
               </div>
             </div>
           </div>
