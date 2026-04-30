@@ -36,7 +36,15 @@ export default defineConfig({
             const normalizedId = normalizeModuleId(id);
 
             if (normalizedId.includes('/node_modules/')) {
-              if (normalizedId.includes('/react/') || normalizedId.includes('/react-dom/') || normalizedId.includes('/react-router-dom/')) {
+              // Keep the React runtime ecosystem in one chunk to avoid
+              // cross-chunk circular imports at runtime (blank screen crash).
+              if (
+                normalizedId.includes('/react/')
+                || normalizedId.includes('/react-dom/')
+                || normalizedId.includes('/react-router/')
+                || normalizedId.includes('/react-router-dom/')
+                || normalizedId.includes('/scheduler/')
+              ) {
                 return 'vendor-react';
               }
               if (normalizedId.includes('/framer-motion/')) return 'vendor-motion';
