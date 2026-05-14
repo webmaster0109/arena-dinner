@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.utils import timezone
+from django.utils.html import escape
 
 from .emailing import EmailAttachment, send_email
 
@@ -561,6 +562,130 @@ def send_payout_failed_email(*, user, tournament, amount: int, transaction_id: s
     )
 
 
+def send_tournament_winner_email(
+    *,
+    user,
+    tournament,
+    position: int,
+    prize_amount: int,
+    team_name: str | None = None,
+    match_number: int | None = None,
+    map_name: str | None = None,
+    total_points: int | None = None,
+    kills: int | None = None,
+    placement_points: int | None = None,
+    kill_points: int | None = None,
+):
+    leaderboard_url = f"{settings.APP_BASE_URL}/tournaments/{tournament.id}"
+    position_suffix = {1: "st", 2: "nd", 3: "rd"}.get(position, "th")
+    rank_label = f"{position}{position_suffix}"
+    title = f"You finished {rank_label} in {tournament.title}"
+    rows = (
+        _detail_row("Tournament", tournament.title) +
+        _detail_row("Final Position", f"#{position}", highlight=True) +
+        _detail_row("Prize Credited", f"₹{prize_amount}", highlight=True)
+    )
+    if team_name:
+        rows += _detail_row("Team", team_name)
+    if match_number is not None:
+        rows += _detail_row("Match", f"#{match_number}")
+    if map_name:
+        rows += _detail_row("Map", map_name)
+    if total_points is not None:
+        rows += _detail_row("Total Points", str(total_points))
+    if kills is not None:
+        rows += _detail_row("Kills", str(kills))
+    if placement_points is not None:
+        rows += _detail_row("Placement Points", str(placement_points))
+    if kill_points is not None:
+        rows += _detail_row("Kill Points", str(kill_points))
+
+    body = f"""
+    <p style="margin:0 0 16px;color:{_TEXT};font-size:15px;line-height:1.6;">
+      Hi <strong style="color:#fff;">{user.username}</strong>,<br>
+      Congratulations! Tournament results are now confirmed and your winner payout has been credited.
+    </p>
+    {_detail_table(rows)}
+    {_info_banner("🏆",
+        "Keep this email for your record. You can also verify standings and payout details from the tournament page.",
+        "#0f2a1a", _SUCCESS)}
+    {_cta_button("View Tournament Results", leaderboard_url)}"""
+
+    return send_email(
+        to_emails=user.email,
+        subject=f"🏆 Winner payout confirmed - {tournament.title}",
+        html=_wrap_email(
+            title,
+            body,
+            hero_icon="🏆",
+            hero_subtitle="Final results are locked and your reward is credited.",
+        ),
+    )
+
+
+def send_tournament_room_code_email(
+    *,
+    user,
+    tournament,
+    game_label: str,
+    match_number: int,
+    room_code: str,
+    room_password: str | None = None,
+    match_start_time: str | None = None,
+    instructions: str | None = None,
+    custom_message: str | None = None,
+) -> bool:
+    tournament_url = f"{settings.APP_BASE_URL}/tournaments/{tournament.id}"
+    rows = (
+        _detail_row("Tournament", tournament.title, highlight=True)
+        + _detail_row("Game", game_label)
+        + _detail_row("Match", f"Match {int(match_number)}")
+        + _detail_row("Room Code", escape(room_code), highlight=True)
+    )
+    if room_password:
+        rows += _detail_row("Room Password", escape(room_password), highlight=True)
+    if match_start_time:
+        rows += _detail_row("Start Time", escape(match_start_time))
+
+    message_html = ""
+    if custom_message:
+        message_html += f"""
+        <div style="background:{_CARD_INNER};border:1px solid {_BORDER};border-radius:10px;padding:14px 16px;margin:16px 0 10px;">
+          <p style="margin:0;color:{_MUTED};font-size:12px;letter-spacing:.08em;text-transform:uppercase;">Organizer Message</p>
+          <p style="margin:8px 0 0;color:{_TEXT};font-size:13px;line-height:1.7;white-space:pre-wrap;">{escape(custom_message)}</p>
+        </div>"""
+
+    if instructions:
+        message_html += f"""
+        <div style="background:{_CARD_INNER};border:1px solid {_BORDER};border-radius:10px;padding:14px 16px;margin:0 0 10px;">
+          <p style="margin:0;color:{_MUTED};font-size:12px;letter-spacing:.08em;text-transform:uppercase;">Instructions</p>
+          <p style="margin:8px 0 0;color:{_TEXT};font-size:13px;line-height:1.7;white-space:pre-wrap;">{escape(instructions)}</p>
+        </div>"""
+
+    body = f"""
+    <p style="margin:0 0 16px;color:{_TEXT};font-size:15px;line-height:1.6;">
+      Hi <strong style="color:#fff;">{user.username}</strong>,<br>
+      Your organizer has shared the private room details for your upcoming tournament match.
+    </p>
+    {_detail_table(rows)}
+    {message_html}
+    {_info_banner("⚠️",
+        "Do not share this room code with unregistered users. Unauthorized sharing may lead to disqualification.",
+        "#2a1a0f", _GOLD)}
+    {_cta_button("Open Tournament", tournament_url)}
+    """
+    return send_email(
+        to_emails=user.email,
+        subject=f"🎮 Room Code - {tournament.title} (Match {int(match_number)})",
+        html=_wrap_email(
+            "Tournament Room Code",
+            body,
+            hero_icon="🎮",
+            hero_subtitle="Use these details to join your match lobby on time.",
+        ),
+    )
+
+
 def send_low_balance_alert_email(*, organizer, required_amount: int, current_balance: int):
     wallet_url = getattr(settings, "APP_BASE_URL", "#") + "/org/settings"
     body = f"""
@@ -652,4 +777,90 @@ def send_payment_invoice_email(*, user, invoice, transaction, pdf_bytes: bytes, 
                 content_type="application/pdf",
             )
         ],
+    )
+
+
+def send_contact_us_submission_email(
+    *,
+    to_emails,
+    submission,
+    website_name: str,
+) -> bool:
+    subject = f"[{website_name}] Contact Us: {submission.subject}"
+    body = f"""
+    <p style="margin:0 0 16px;color:{_TEXT};font-size:15px;line-height:1.6;">
+      A new contact request was submitted from the public website.
+    </p>
+    {_detail_table(
+        _detail_row("Name", escape(submission.name)) +
+        _detail_row("Email", escape(submission.email), highlight=True) +
+        _detail_row("Phone", escape(submission.phone_number or "Not provided")) +
+        _detail_row("Subject", escape(submission.subject)) +
+        _detail_row("Source IP", escape(submission.source_ip or "Unknown"))
+    )}
+    <div style="background:{_CARD_INNER};border:1px solid {_BORDER};border-radius:10px;padding:16px;margin:14px 0 6px;">
+      <p style="margin:0 0 8px;color:{_MUTED};font-size:12px;letter-spacing:.08em;text-transform:uppercase;">Message</p>
+      <p style="margin:0;color:{_TEXT};font-size:14px;line-height:1.7;white-space:pre-wrap;">{escape(submission.message)}</p>
+    </div>"""
+    return send_email(
+        to_emails=to_emails,
+        subject=subject,
+        html=_wrap_email(
+            "New Contact Submission",
+            body,
+            hero_icon="📬",
+            hero_subtitle="A visitor submitted a new Contact Us request.",
+        ),
+    )
+
+
+def send_contact_us_ack_email(*, submission, website_name: str) -> bool:
+    body = f"""
+    <p style="margin:0 0 16px;color:{_TEXT};font-size:15px;line-height:1.7;">
+      Hi <strong style="color:#fff;">{escape(submission.name)}</strong>,<br>
+      Thanks for contacting <strong>{escape(website_name)}</strong>. Your request has been received and shared with our support team.
+    </p>
+    {_detail_table(
+        _detail_row("Subject", escape(submission.subject), highlight=True) +
+        _detail_row("Submitted At", timezone.localtime(submission.created_at).strftime("%d %b %Y, %I:%M %p")) +
+        _detail_row("Reference", str(submission.id)[:8].upper())
+    )}
+    <p style="margin:0;color:{_MUTED};font-size:13px;line-height:1.7;">
+      We will get back to you at <strong style="color:{_TEXT};">{escape(submission.email)}</strong> as soon as possible.
+    </p>"""
+    return send_email(
+        to_emails=submission.email,
+        subject=f"We received your message - {website_name}",
+        html=_wrap_email(
+            "Contact Request Received",
+            body,
+            hero_icon="✅",
+            hero_subtitle="Your message is in our queue and will be reviewed shortly.",
+        ),
+    )
+
+
+def render_promotional_email_html(*, subject: str, body_text: str) -> str:
+    normalized_subject = escape((subject or "").strip() or "Platform Update")
+    normalized_body = escape((body_text or "").strip()).replace("\n", "<br>")
+    body = f"""
+    <p style="margin:0 0 16px;color:{_TEXT};font-size:15px;line-height:1.7;">
+      {normalized_body}
+    </p>
+    <p style="margin:14px 0 0;color:{_MUTED};font-size:13px;line-height:1.7;">
+      You are receiving this promotional update because you are a registered user of {escape(get_website_name())}.
+    </p>"""
+    return _wrap_email(
+        normalized_subject,
+        body,
+        hero_icon="📣",
+        hero_subtitle="Latest update from the platform team.",
+    )
+
+
+def send_promotional_email(*, to_email: str, subject: str, body_text: str) -> bool:
+    return send_email(
+        to_emails=to_email,
+        subject=subject,
+        html=render_promotional_email_html(subject=subject, body_text=body_text),
     )

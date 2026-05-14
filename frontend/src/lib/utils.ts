@@ -2,9 +2,18 @@ import type { TournamentStatus, GameType } from '../types/database';
 
 export function formatCurrency(paise: number): string {
   const rupees = paise / 100;
-  if (rupees >= 100000) return `₹${(rupees / 100000).toFixed(1)}L`;
-  if (rupees >= 1000) return `₹${(rupees / 1000).toFixed(0)}K`;
-  return `₹${rupees.toLocaleString()}`;
+  const sign = rupees < 0 ? '-' : '';
+  const absRupees = Math.abs(rupees);
+
+  const compact = (value: number, suffix: 'K' | 'L') => {
+    const rounded = value.toFixed(1);
+    const normalized = rounded.endsWith('.0') ? rounded.slice(0, -2) : rounded;
+    return `${sign}₹${normalized}${suffix}`;
+  };
+
+  if (absRupees >= 100000) return compact(absRupees / 100000, 'L');
+  if (absRupees >= 1000) return compact(absRupees / 1000, 'K');
+  return `${sign}₹${absRupees.toLocaleString('en-IN')}`;
 }
 
 export function formatTimeLeft(deadline: string | null): string {
@@ -40,10 +49,12 @@ export function getStatusConfig(status: TournamentStatus) {
 }
 
 export function getGameConfig(game: GameType) {
-  return {
+  const configs = {
     bgmi: { label: 'BGMI', variant: 'bgmi' as const, color: 'text-gold-300' },
     freefire: { label: 'Free Fire', variant: 'freefire' as const, color: 'text-orange-300' },
-  }[game];
+    cod_mobile: { label: 'COD Mobile', variant: 'codmobile' as const, color: 'text-cyan-300' },
+  };
+  return configs[game] ?? configs.bgmi;
 }
 
 export function getTeamSizeLabel(size: string): string {

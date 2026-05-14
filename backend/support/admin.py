@@ -3,7 +3,7 @@ from datetime import timedelta
 from django.contrib import admin
 from django.utils import timezone
 
-from .models import SupportTicket, TicketAttachment, TicketMessage, TicketStatusEvent
+from .models import ContactSubmission, SupportTicket, TicketAttachment, TicketMessage, TicketStatusEvent
 
 
 class TicketAttachmentInline(admin.TabularInline):
@@ -103,3 +103,27 @@ class TicketStatusEventAdmin(admin.ModelAdmin):
     list_filter = ("to_status",)
     search_fields = ("ticket__ticket_number", "note")
     autocomplete_fields = ("ticket", "changed_by")
+
+
+@admin.register(ContactSubmission)
+class ContactSubmissionAdmin(admin.ModelAdmin):
+    list_display = (
+        "name",
+        "email",
+        "subject",
+        "delivery_status",
+        "delivery_attempts",
+        "sent_at",
+        "created_at",
+    )
+    list_filter = ("delivery_status", "created_at")
+    search_fields = ("name", "email", "subject", "message", "source_ip")
+    readonly_fields = (
+        "id",
+        "created_at",
+        "updated_at",
+        "delivery_attempts",
+        "sent_at",
+        "last_attempt_at",
+        "last_error",
+    )

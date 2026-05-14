@@ -15,6 +15,8 @@ from channels.layers import get_channel_layer
 from django.db.models import Q
 from django.utils import timezone
 
+from push_notifications.services import queue_web_push_for_notifications
+
 from .leaderboard import compute_delta
 from .models import EmailEventLog, Match, MatchSchedule, Notification, Tournament
 
@@ -160,20 +162,29 @@ def process_match_schedule_reminders() -> dict:
                 ignore_conflicts=True,
             )
 
-            Notification.objects.bulk_create(
+            created_notifications = Notification.objects.bulk_create(
                 [
                     Notification(
                         user_id=item["user_id"],
                         type=Notification.Kind.TOURNAMENT,
+                        category=Notification.Category.TOURNAMENT_START,
                         title=f"Match {item['match_number']} starts in {item['reminder_hours']}h",
                         message=(
                             f"{item['tournament_title']} match {item['match_number']} "
                             f"is scheduled at {timezone.localtime(item['scheduled_at']).strftime('%d %b %Y, %I:%M %p')}."
                         ),
+                        action_url="/dashboard/tournaments",
+                        metadata={
+                            "tournament_id": str(item["tournament_id"]),
+                            "match_number": item["match_number"],
+                            "scheduled_at": item["scheduled_at"].isoformat(),
+                            "reminder_hours": item["reminder_hours"],
+                        },
                     )
                     for item in new_candidates
                 ]
             )
+            queue_web_push_for_notifications(created_notifications)
             sent_notifications = len(new_candidates)
 
     if touched_24h_ids:

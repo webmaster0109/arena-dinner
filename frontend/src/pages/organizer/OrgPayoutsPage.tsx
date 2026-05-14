@@ -71,6 +71,9 @@ export function OrgPayoutsPage() {
     let transactionId: string | null = null;
     try {
       const order = await dashboardsApi.createWalletTopupOrder(amount);
+      if (!order.transaction_id || !order.order_id || !order.payment_session_id) {
+        throw new Error('Wallet top-up order could not be created.');
+      }
       transactionId = order.transaction_id;
       await openCashfreeCheckout({
         paymentSessionId: order.payment_session_id,

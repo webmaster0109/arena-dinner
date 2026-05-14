@@ -9,6 +9,7 @@ interface TournamentCardProps {
   tournament: Tournament;
   linkTo?: string;
   actionLabel?: string;
+  isRegistered?: boolean;
   extraBadges?: ReactNode;
   bottomMeta?: ReactNode;
   className?: string;
@@ -18,6 +19,7 @@ export function TournamentCard({
   tournament,
   linkTo,
   actionLabel,
+  isRegistered = false,
   extraBadges,
   bottomMeta,
   className = '',
@@ -30,7 +32,7 @@ export function TournamentCard({
   const fillPercent = Math.min(100, Math.round((filledSlots / totalSlots) * 100));
   const entryLabel = tournament.entry_fee === 0 ? 'Free' : formatCurrency(tournament.entry_fee);
   const typeLabel = tournament.is_private ? 'Invite' : 'Cash';
-  const tourActionLabel = actionLabel ?? (tournament.status === 'ongoing' ? 'Watch Live' : 'Register');
+  const tourActionLabel = actionLabel ?? (isRegistered ? 'Registered' : (tournament.status === 'ongoing' ? 'Watch Live' : 'Register'));
   const destination = linkTo ?? `/tournaments/${tournament.id}`;
   const slotsWarn = fillPercent >= 85;
   const prizePoolDisplay = Math.max(0, Math.round((tournament.prize_pool || 0) / 100)).toLocaleString('en-IN');

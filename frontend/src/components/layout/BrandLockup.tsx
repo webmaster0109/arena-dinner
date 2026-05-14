@@ -22,7 +22,10 @@ export function BrandLockup({
   textClassName,
 }: BrandLockupProps) {
   const [logoLoadFailed, setLogoLoadFailed] = useState(false);
-  const normalizedLogo = useMemo(() => (websiteLogo ?? '').trim(), [websiteLogo]);
+  const normalizedLogo = useMemo(
+    () => (typeof websiteLogo === 'string' ? websiteLogo.trim() : ''),
+    [websiteLogo],
+  );
 
   useEffect(() => {
     setLogoLoadFailed(false);

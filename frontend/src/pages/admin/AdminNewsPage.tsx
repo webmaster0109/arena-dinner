@@ -15,9 +15,15 @@ interface FormState {
   content: string;
   cover_image_url: string;
   category: NewsPost['category'];
+  content_type: NewsPost['content_type'];
+  tags: string;
   source_name: string;
   source_url: string;
   read_time_minutes: string;
+  seo_title: string;
+  seo_description: string;
+  canonical_url: string;
+  share_image_url: string;
   is_published: boolean;
   published_at: string;
 }
@@ -29,15 +35,28 @@ const CATEGORY_OPTIONS: Array<{ value: NewsPost['category']; label: string }> = 
   { value: 'general', label: 'General' },
 ];
 
+const CONTENT_TYPE_OPTIONS: Array<{ value: NewsPost['content_type']; label: string }> = [
+  { value: 'news', label: 'News' },
+  { value: 'game_guide', label: 'Game Guide' },
+  { value: 'tournament_recap', label: 'Tournament Recap' },
+  { value: 'winner_interview', label: 'Winner Interview' },
+];
+
 const EMPTY_FORM: FormState = {
   title: '',
   excerpt: '',
   content: '',
   cover_image_url: '',
   category: 'bgmi',
+  content_type: 'news',
+  tags: '',
   source_name: '',
   source_url: '',
   read_time_minutes: '3',
+  seo_title: '',
+  seo_description: '',
+  canonical_url: '',
+  share_image_url: '',
   is_published: true,
   published_at: '',
 };
@@ -92,9 +111,15 @@ export function AdminNewsPage() {
       content: post.content,
       cover_image_url: post.cover_image_url ?? '',
       category: post.category,
+      content_type: post.content_type,
+      tags: post.tags.join(', '),
       source_name: post.source_name ?? '',
       source_url: post.source_url ?? '',
       read_time_minutes: String(post.read_time_minutes || 3),
+      seo_title: post.seo_title ?? '',
+      seo_description: post.seo_description ?? '',
+      canonical_url: post.canonical_url ?? '',
+      share_image_url: post.share_image_url ?? '',
       is_published: post.is_published,
       published_at: toLocalDatetime(post.published_at),
     });
@@ -114,9 +139,18 @@ export function AdminNewsPage() {
         content: form.content.trim(),
         cover_image_url: form.cover_image_url.trim() || null,
         category: form.category,
+        content_type: form.content_type,
+        tags: form.tags
+          .split(',')
+          .map((tag) => tag.trim())
+          .filter(Boolean),
         source_name: form.source_name.trim() || null,
         source_url: form.source_url.trim() || null,
         read_time_minutes: Math.max(1, Number.parseInt(form.read_time_minutes || '3', 10) || 3),
+        seo_title: form.seo_title.trim() || null,
+        seo_description: form.seo_description.trim() || null,
+        canonical_url: form.canonical_url.trim() || null,
+        share_image_url: form.share_image_url.trim() || null,
         is_published: form.is_published,
         published_at: form.published_at || null,
       };
@@ -195,7 +229,7 @@ export function AdminNewsPage() {
                 onChange={(event) => updateField('content', event.target.value)}
                 placeholder="Write full article content here..."
               />
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                 <label className="space-y-1.5">
                   <span className="text-xs font-semibold text-slate-400">Category</span>
                   <select
@@ -204,6 +238,18 @@ export function AdminNewsPage() {
                     className="w-full h-11 rounded-xl border border-arena-border bg-arena-surface px-3 text-sm text-white outline-none focus:border-gold-500"
                   >
                     {CATEGORY_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>{option.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1.5">
+                  <span className="text-xs font-semibold text-slate-400">Content Type</span>
+                  <select
+                    value={form.content_type}
+                    onChange={(event) => updateField('content_type', event.target.value as NewsPost['content_type'])}
+                    className="w-full h-11 rounded-xl border border-arena-border bg-arena-surface px-3 text-sm text-white outline-none focus:border-gold-500"
+                  >
+                    {CONTENT_TYPE_OPTIONS.map((option) => (
                       <option key={option.value} value={option.value}>{option.label}</option>
                     ))}
                   </select>
@@ -224,6 +270,13 @@ export function AdminNewsPage() {
                 />
               </div>
               <Input
+                label="Tags"
+                value={form.tags}
+                onChange={(event) => updateField('tags', event.target.value)}
+                placeholder="bgmi strategy, finals recap, winner interview"
+                hint="Comma-separated. Used for content discovery and article metadata."
+              />
+              <Input
                 label="Source URL"
                 value={form.source_url}
                 onChange={(event) => updateField('source_url', event.target.value)}
@@ -236,6 +289,42 @@ export function AdminNewsPage() {
                 folder="news/covers"
                 previewClassName="w-full h-44 object-cover rounded-xl border border-arena-border bg-arena-surface"
               />
+              <div className="arena-card p-4 space-y-4">
+                <div>
+                  <p className="text-sm font-semibold text-white">SEO & Share Card</p>
+                  <p className="text-xs text-slate-500 mt-1">Optional fields. Blank values fall back to title, excerpt, cover image, and /news/slug.</p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <Input
+                    label="SEO Title"
+                    value={form.seo_title}
+                    maxLength={70}
+                    onChange={(event) => updateField('seo_title', event.target.value)}
+                    placeholder="Short search title"
+                  />
+                  <Input
+                    label="Canonical URL"
+                    value={form.canonical_url}
+                    onChange={(event) => updateField('canonical_url', event.target.value)}
+                    placeholder="https://yourdomain.com/news/story-slug"
+                  />
+                </div>
+                <Textarea
+                  label="SEO Description"
+                  rows={3}
+                  maxLength={180}
+                  value={form.seo_description}
+                  onChange={(event) => updateField('seo_description', event.target.value)}
+                  placeholder="Search and social preview summary."
+                />
+                <Input
+                  label="Share Image URL"
+                  value={form.share_image_url}
+                  onChange={(event) => updateField('share_image_url', event.target.value)}
+                  placeholder="https://cdn.example.com/share-card.jpg"
+                  hint="Used for OpenGraph and Twitter cards. Leave blank to use cover image."
+                />
+              </div>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <label className="arena-card p-3 flex items-center gap-2 text-sm text-slate-300">
                   <input
@@ -303,6 +392,8 @@ export function AdminNewsPage() {
                           <p className="text-2xs text-slate-500 mt-1">@{post.slug}</p>
                           <p className="text-2xs text-cyan-300 mt-1">
                             {CATEGORY_OPTIONS.find((option) => option.value === post.category)?.label ?? 'General'}
+                            {' / '}
+                            {CONTENT_TYPE_OPTIONS.find((option) => option.value === post.content_type)?.label ?? 'News'}
                             {post.source_name ? ` - ${post.source_name}` : ''}
                           </p>
                         </div>

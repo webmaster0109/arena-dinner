@@ -1,7 +1,8 @@
+import { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import {
   LayoutDashboard, Trophy, Users, Wallet, Settings,
-  Plus, BarChart3, ShieldCheck, Building2, Swords, ChevronRight, Gift, Newspaper, LifeBuoy, Search, PanelLeftClose, PanelLeftOpen
+  Plus, BarChart3, ShieldCheck, Building2, Swords, ChevronRight, Gift, Newspaper, LifeBuoy, Search, PanelLeftClose, PanelLeftOpen, Mail, Bell, Award, TicketPercent
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 
@@ -20,7 +21,14 @@ interface SidebarProps {
 export function Sidebar({ collapsed = false, onToggle }: SidebarProps) {
   const { profile } = useAuth();
   const location = useLocation();
+  const [avatarLoadFailed, setAvatarLoadFailed] = useState(false);
   const role = profile?.role ?? 'player';
+  const avatarUrl = typeof profile?.avatar_url === 'string' ? profile.avatar_url.trim() : '';
+  const showAvatarImage = avatarUrl.length > 0 && !avatarLoadFailed;
+
+  useEffect(() => {
+    setAvatarLoadFailed(false);
+  }, [profile?.avatar_url]);
 
   const playerNav: NavItem[] = [
     { label: 'Overview', path: '/dashboard', icon: <LayoutDashboard size={18} /> },
@@ -29,6 +37,7 @@ export function Sidebar({ collapsed = false, onToggle }: SidebarProps) {
     { label: 'Search Teams', path: '/dashboard/search-teams', icon: <Search size={18} /> },
     { label: 'Wallet', path: '/dashboard/wallet', icon: <Wallet size={18} /> },
     { label: 'Referral', path: '/dashboard/referrals', icon: <Gift size={18} /> },
+    { label: 'Achievements', path: '/dashboard/achievements', icon: <Award size={18} /> },
     { label: 'Help & Support', path: '/dashboard/help-center', icon: <LifeBuoy size={18} /> },
     { label: 'Profile', path: '/dashboard/profile', icon: <Settings size={18} /> },
   ];
@@ -47,8 +56,11 @@ export function Sidebar({ collapsed = false, onToggle }: SidebarProps) {
     { label: 'Organizers', path: '/admin/tenants', icon: <Building2 size={18} /> },
     { label: 'Users', path: '/admin/users', icon: <Users size={18} /> },
     { label: 'News', path: '/admin/news', icon: <Newspaper size={18} /> },
+    { label: 'Notifications', path: '/admin/notifications', icon: <Bell size={18} /> },
     { label: 'Support Tickets', path: '/admin/support', icon: <LifeBuoy size={18} /> },
     { label: 'Finance', path: '/admin/finance', icon: <BarChart3 size={18} /> },
+    { label: 'Promo Codes', path: '/admin/promo-codes', icon: <TicketPercent size={18} /> },
+    { label: 'Promo Emails', path: '/admin/promotional-emails', icon: <Mail size={18} /> },
     { label: 'Settings', path: '/admin/settings', icon: <ShieldCheck size={18} /> },
   ];
 
@@ -66,9 +78,18 @@ export function Sidebar({ collapsed = false, onToggle }: SidebarProps) {
     <aside className={`${collapsed ? 'w-[78px]' : 'w-60'} flex-shrink-0 bg-[linear-gradient(180deg,rgba(16,21,32,0.98),rgba(12,16,25,0.98))] border-r border-arena-border/90 shadow-[20px_0_42px_-34px_rgba(0,0,0,0.92)] flex flex-col min-h-0 transition-[width] duration-200 motion-reduce:transition-none`}>
       <div className={`p-4 border-b border-arena-border/80 ${collapsed ? 'px-2' : ''}`}>
         <div className={`flex items-center ${collapsed ? 'flex-col gap-2 justify-center' : 'gap-3'}`}>
-          <div className="w-10 h-10 arena-chamfer bg-gradient-to-br from-gold-500 to-gold-300 border border-gold-300/45 flex items-center justify-center text-[#111723] font-bold shadow-[0_8px_20px_-10px_rgba(176,219,44,0.9)] flex-shrink-0">
-            {profile?.username?.[0]?.toUpperCase() ?? 'U'}
-          </div>
+          {showAvatarImage ? (
+            <img
+              src={avatarUrl}
+              alt={`${profile?.username ?? 'User'} avatar`}
+              className="w-10 h-10 rounded-lg object-cover border border-arena-border/80 shadow-[0_8px_20px_-10px_rgba(0,0,0,0.9)] flex-shrink-0"
+              onError={() => setAvatarLoadFailed(true)}
+            />
+          ) : (
+            <div className="w-10 h-10 arena-chamfer bg-gradient-to-br from-gold-500 to-gold-300 border border-gold-300/45 flex items-center justify-center text-[#111723] font-bold shadow-[0_8px_20px_-10px_rgba(176,219,44,0.9)] flex-shrink-0">
+              {profile?.username?.[0]?.toUpperCase() ?? 'U'}
+            </div>
+          )}
           {!collapsed && (
             <div className="min-w-0">
               <p className="text-sm font-bold text-white truncate tracking-wide">{profile?.username ?? 'Player'}</p>

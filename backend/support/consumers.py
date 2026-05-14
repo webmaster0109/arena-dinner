@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from urllib.parse import parse_qs
+from http.cookies import SimpleCookie
 
+from django.conf import settings
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
@@ -67,15 +68,14 @@ class SupportTicketConsumer(AsyncJsonWebsocketConsumer):
         await self.send_json(event["data"])
 
     def _extract_token(self) -> str | None:
-        query = parse_qs(self.scope.get("query_string", b"").decode("utf-8"))
-        token = query.get("token", [None])[0]
-        if token:
-            return token
-
         headers = dict(self.scope.get("headers", []))
-        auth_header = headers.get(b"authorization", b"").decode("utf-8")
-        if auth_header.lower().startswith("bearer "):
-            return auth_header.split(" ", 1)[1].strip()
+        cookie_header = headers.get(b"cookie", b"").decode("utf-8")
+        if cookie_header:
+            cookies = SimpleCookie()
+            cookies.load(cookie_header)
+            access_cookie = cookies.get(settings.JWT_ACCESS_COOKIE_NAME)
+            if access_cookie is not None:
+                return access_cookie.value
         return None
 
     @database_sync_to_async

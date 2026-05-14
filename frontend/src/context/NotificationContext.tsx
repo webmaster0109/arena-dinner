@@ -1,4 +1,14 @@
 import { createContext, useContext, useState, useCallback, type ReactNode } from 'react';
+
+function generateUUID(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = Math.random() * 16 | 0;
+    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+  });
+}
 import { CheckCircle, AlertTriangle, Info, Skull, Trophy, X } from 'lucide-react';
 
 type ToastType = 'info' | 'success' | 'warning' | 'elimination' | 'prize';
@@ -55,7 +65,7 @@ export function NotificationProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const notify = useCallback((type: ToastType, title: string, message?: string) => {
-    const id = crypto.randomUUID();
+    const id = generateUUID();
     setToasts((prev) => [...prev.slice(-2), { id, type, title, message }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));

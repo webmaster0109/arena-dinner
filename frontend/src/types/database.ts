@@ -1,6 +1,6 @@
 export type UserRole = 'player' | 'captain' | 'organizer' | 'admin';
-export type GameType = 'bgmi' | 'freefire';
-export type ReferralStatus = 'pending' | 'confirmed' | 'rewarded';
+export type GameType = 'bgmi' | 'freefire' | 'cod_mobile';
+export type ReferralStatus = 'pending' | 'confirmed' | 'rewarded' | 'invalid';
 export type TournamentStatus = 'draft' | 'open' | 'ongoing' | 'completed' | 'cancelled';
 export type MatchStatus = 'scheduled' | 'lobby' | 'in_progress' | 'completed';
 export type TeamSize = 'solo' | 'duo' | 'squad';
@@ -12,7 +12,9 @@ export type TransactionType =
   | 'withdrawal'
   | 'refund'
   | 'deposit'
-  | 'referral_bonus';
+  | 'referral_bonus'
+  | 'achievement_reward'
+  | 'promo_bonus';
 
 export interface Database {
   public: {
@@ -71,10 +73,15 @@ export interface Database {
   };
 }
 
+export type Gender = 'male' | 'female' | 'other' | 'prefer_not_to_say';
+
 export interface Profile {
   id: string;
   username: string;
   display_name: string | null;
+  full_name: string | null;
+  dob: string | null;
+  gender: Gender | null;
   phone_number: string | null;
   avatar_url: string | null;
   role: UserRole;
@@ -84,6 +91,15 @@ export interface Profile {
   winning_balance: number;
   wallet_balance: number;
   is_email_verified: boolean;
+  google_connected?: boolean;
+  google_email?: string | null;
+  google_linked_at?: string | null;
+  facebook_connected?: boolean;
+  facebook_email?: string | null;
+  facebook_linked_at?: string | null;
+  discord_connected?: boolean;
+  discord_email?: string | null;
+  discord_linked_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -92,6 +108,9 @@ export interface ProfileInsert {
   id: string;
   username: string;
   display_name?: string | null;
+  full_name?: string | null;
+  dob?: string | null;
+  gender?: Gender | null;
   phone_number?: string | null;
   avatar_url?: string | null;
   role?: UserRole;
@@ -101,6 +120,15 @@ export interface ProfileInsert {
   winning_balance?: number;
   wallet_balance?: number;
   is_email_verified?: boolean;
+  google_connected?: boolean;
+  google_email?: string | null;
+  google_linked_at?: string | null;
+  facebook_connected?: boolean;
+  facebook_email?: string | null;
+  facebook_linked_at?: string | null;
+  discord_connected?: boolean;
+  discord_email?: string | null;
+  discord_linked_at?: string | null;
 }
 
 export interface Tenant {
@@ -131,6 +159,9 @@ export interface Tournament {
   id: string;
   tenant_id: string | null;
   organizer_id: string;
+  applied_template_id?: string | null;
+  template_id?: string | null;
+  organizer_username?: string | null;
   title: string;
   description: string | null;
   game: GameType;
@@ -150,8 +181,77 @@ export interface Tournament {
   is_private: boolean;
   private_code: string | null;
   approval_mode: 'auto' | 'manual';
+  required_match_count?: number;
+  map_rotation?: string[];
+  branding_kit?: {
+    id: string;
+    tournament_id: string;
+    primary_color: string;
+    secondary_color: string;
+    accent_color: string;
+    logo_url: string | null;
+    header_text: string | null;
+    footer_text: string | null;
+    is_enabled: boolean;
+    updated_by_id: string | null;
+    updated_at: string | null;
+    created_at: string | null;
+  } | null;
+  sponsor_slots?: Array<{
+    id: string;
+    tournament_id: string;
+    tenant_id: string | null;
+    sponsor_name: string;
+    slot_name: string;
+    placement: 'hero' | 'sidebar' | 'footer' | 'bracket' | 'stream';
+    image_url: string;
+    click_url: string | null;
+    cta_text: string | null;
+    priority: number;
+    is_active: boolean;
+    starts_at: string | null;
+    ends_at: string | null;
+    max_impressions: number | null;
+    impressions_count: number;
+    clicks_count: number;
+    metadata: Record<string, unknown>;
+    created_by_id: string | null;
+    is_visible_now: boolean;
+    created_at: string;
+    updated_at: string;
+  }>;
   created_at: string;
   updated_at: string;
+}
+
+export interface PublicTournamentCalendarOrganizer {
+  id: string;
+  username: string;
+  name: string;
+  logo_url: string | null;
+  is_verified: boolean;
+}
+
+export interface PublicTournamentCalendarItem {
+  id: string;
+  title: string;
+  description: string | null;
+  game: GameType;
+  game_label: string;
+  status: Extract<TournamentStatus, 'open' | 'ongoing'>;
+  status_label: string;
+  mode: TeamSize;
+  mode_label: string;
+  total_slots: number;
+  filled_slots: number;
+  entry_fee: number;
+  prize_pool: number;
+  banner_url: string | null;
+  registration_deadline: string | null;
+  start_date: string | null;
+  end_date: string | null;
+  calendar_at: string | null;
+  organizer: PublicTournamentCalendarOrganizer;
 }
 
 export interface TournamentInsert {
@@ -274,18 +374,32 @@ export interface MatchResultInsert {
 export interface Notification {
   id: string;
   user_id: string;
-  type: 'info' | 'success' | 'warning' | 'elimination' | 'prize';
+  type: 'info' | 'tournament' | 'success' | 'warning' | 'elimination' | 'prize';
+  category:
+    | 'general'
+    | 'tournament_start'
+    | 'payment_status'
+    | 'ticket_reply'
+    | 'withdrawal_status'
+    | 'match_update'
+    | 'reward'
+    | 'account';
   title: string;
   message: string;
+  action_url: string | null;
+  metadata: Record<string, unknown>;
   is_read: boolean;
   created_at: string;
 }
 
 export interface NotificationInsert {
   user_id: string;
-  type: 'info' | 'success' | 'warning' | 'elimination' | 'prize';
+  type: 'info' | 'tournament' | 'success' | 'warning' | 'elimination' | 'prize';
+  category?: Notification['category'];
   title: string;
   message: string;
+  action_url?: string | null;
+  metadata?: Record<string, unknown>;
 }
 
 export interface Transaction {
@@ -320,12 +434,14 @@ export interface Referral {
   referrer_id: string;
   referee_id: string;
   referral_code_id: string;
+  milestone_claim_id?: string | null;
   status: ReferralStatus;
   reward_amount: number;
+  invalid_reason?: string | null;
   created_at: string;
   confirmed_at: string | null;
   rewarded_at: string | null;
-  referee?: Pick<Profile, 'username' | 'avatar_url'>;
+  referee?: Pick<Profile, 'username' | 'avatar_url' | 'full_name'>;
 }
 
 export interface SeasonPassTier {

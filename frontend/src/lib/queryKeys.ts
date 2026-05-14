@@ -7,10 +7,14 @@ export const queryKeys = {
   // Public
   tournaments: (filters?: Record<string, string>) =>
     filters && Object.keys(filters).length ? ['tournaments', filters] : ['tournaments'],
+  tournamentCalendar: (filters?: Record<string, string>) =>
+    filters && Object.keys(filters).length ? ['tournament-calendar', filters] : ['tournament-calendar'],
   tournament: (id: string) => ['tournament', id] as const,
   leaderboard: (id: string) => ['leaderboard', id] as const,
   killFeed: (id: string) => ['kill-feed', id] as const,
-  news: (q?: string, category?: string) => ['news', q ?? '', category ?? 'all'] as const,
+  news: (q?: string, category?: string, contentType?: string, tag?: string) =>
+    ['news', q ?? '', category ?? 'all', contentType ?? 'all', tag ?? ''] as const,
+  newsTaxonomy: () => ['news-taxonomy'] as const,
   newsDetail: (slug: string) => ['news-detail', slug] as const,
 
   // Authenticated — player

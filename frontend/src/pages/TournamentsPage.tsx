@@ -4,9 +4,10 @@ import { useQuery } from '@tanstack/react-query';
 import { PageShell } from '../components/layout/PageShell';
 import { TournamentCard } from '../components/tournament/TournamentCard';
 import { SkeletonTournamentCard } from '../components/ui/Skeleton';
-import { tournamentsApi } from '../lib/api';
+import { dashboardsApi, tournamentsApi } from '../lib/api';
 import { queryKeys } from '../lib/queryKeys';
 import type { GameType, Tournament, TournamentStatus } from '../types/database';
+import { useAuth } from '../context/AuthContext';
 
 type Filter = {
   search: string;
@@ -35,6 +36,7 @@ const ENTRY_OPTIONS = [
 ];
 
 export function TournamentsPage() {
+  const { user, profile } = useAuth();
   const [filters, setFilters] = useState<Filter>({
     search: '',
     game: 'all',
@@ -47,6 +49,20 @@ export function TournamentsPage() {
     queryFn: () => tournamentsApi.list(),
     staleTime: 30_000,
   });
+
+  const canCheckPlayerRegistrations = Boolean(user && (profile?.role === 'player' || profile?.role === 'captain'));
+  const { data: playerTournamentData } = useQuery({
+    queryKey: ['player-tournaments-summary-for-listing'],
+    queryFn: () => dashboardsApi.playerTournaments(),
+    enabled: canCheckPlayerRegistrations,
+    staleTime: 30_000,
+  });
+
+  const paidRegisteredTournamentIds = new Set(
+    (playerTournamentData?.registered ?? [])
+      .filter((registration) => registration.payment_status === 'paid' && registration.approval_status !== 'rejected')
+      .map((registration) => registration.tournament.id),
+  );
 
   const updateFilter = <K extends keyof Filter>(key: K, value: Filter[K]) => {
     setFilters((f) => ({ ...f, [key]: value }));
@@ -155,7 +171,11 @@ export function TournamentsPage() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
             {filtered.map((t) => (
-              <TournamentCard key={t.id} tournament={t} />
+              <TournamentCard
+                key={t.id}
+                tournament={t}
+                isRegistered={paidRegisteredTournamentIds.has(t.id)}
+              />
             ))}
           </div>
         )}

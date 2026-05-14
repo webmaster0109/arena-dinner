@@ -4,6 +4,8 @@ import { Eye, EyeOff, Mail, Lock } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { GoogleAuthButton } from '../../components/auth/GoogleAuthButton';
+import { FacebookAuthButton } from '../../components/auth/FacebookAuthButton';
+import { DiscordAuthButton } from '../../components/auth/DiscordAuthButton';
 import { PageShell } from '../../components/layout/PageShell';
 import { BrandLockup } from '../../components/layout/BrandLockup';
 import { useNotification } from '../../context/NotificationContext';
@@ -26,7 +28,7 @@ function roleMatches(intendedRole: AuthRole, actualRole: string) {
 export function LoginPage({ intendedRole }: LoginPageProps) {
   const navigate = useNavigate();
   const { notify } = useNotification();
-  const { signIn, signInWithGoogle, signOut } = useAuth();
+  const { signIn, signInWithGoogle, signInWithFacebook, signInWithDiscord, signOut } = useAuth();
   const { settings } = useSiteSettings();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -116,6 +118,44 @@ export function LoginPage({ intendedRole }: LoginPageProps) {
     else navigate('/dashboard');
   };
 
+  const handleFacebookLogin = async (accessToken: string) => {
+    setError('');
+    const requestedRole = intendedRole === 'admin' ? undefined : intendedRole;
+    const session = await signInWithFacebook({ access_token: accessToken, role: requestedRole });
+
+    if (intendedRole && !roleMatches(intendedRole, session.profile.role)) {
+      await signOut();
+      const expected = intendedRole === 'player' ? 'player/captain' : intendedRole;
+      throw new Error(`This account does not have ${expected} access. Please use the correct login page.`);
+    }
+
+    notify('success', 'Welcome back!', 'Successfully signed in with Facebook.');
+    if (session.profile.role === 'admin') navigate('/admin');
+    else if (session.profile.role === 'organizer') navigate('/org/dashboard');
+    else navigate('/dashboard');
+  };
+
+  const handleDiscordLogin = async (code: string, redirectUri: string) => {
+    setError('');
+    const requestedRole = intendedRole === 'admin' ? undefined : intendedRole;
+    const session = await signInWithDiscord({
+      code,
+      redirect_uri: redirectUri,
+      role: requestedRole,
+    });
+
+    if (intendedRole && !roleMatches(intendedRole, session.profile.role)) {
+      await signOut();
+      const expected = intendedRole === 'player' ? 'player/captain' : intendedRole;
+      throw new Error(`This account does not have ${expected} access. Please use the correct login page.`);
+    }
+
+    notify('success', 'Welcome back!', 'Successfully signed in with Discord.');
+    if (session.profile.role === 'admin') navigate('/admin');
+    else if (session.profile.role === 'organizer') navigate('/org/dashboard');
+    else navigate('/dashboard');
+  };
+
   return (
     <PageShell variant="public">
       <div className="min-h-[calc(100vh-64px)] arena-app flex">
@@ -163,7 +203,15 @@ export function LoginPage({ intendedRole }: LoginPageProps) {
 
             {intendedRole !== 'admin' ? (
               <>
-                <GoogleAuthButton text="signin_with" onCredential={handleGoogleLogin} disabled={loading} />
+                <div className="space-y-3">
+                  <GoogleAuthButton text="signin_with" onCredential={handleGoogleLogin} disabled={loading} />
+                  {settings.facebook_auth_enabled && (
+                    <FacebookAuthButton label="Sign in with Facebook" onAccessToken={handleFacebookLogin} disabled={loading} />
+                  )}
+                  {settings.discord_auth_enabled && (
+                    <DiscordAuthButton label="Sign in with Discord" onCode={handleDiscordLogin} disabled={loading} />
+                  )}
+                </div>
                 <div className="my-5 flex items-center gap-3">
                   <div className="h-px flex-1 bg-arena-border" />
                   <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">or continue with email</span>

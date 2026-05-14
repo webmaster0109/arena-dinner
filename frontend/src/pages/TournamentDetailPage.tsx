@@ -1,19 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import {
   Calendar, Users, Zap, Trophy, Clock, ChevronRight,
-  Shield, ArrowLeft, ExternalLink, Crown, Medal, Award, Star
+  Shield, ArrowLeft, ExternalLink, Crown, Medal, Award, Star, TicketPercent
 } from 'lucide-react';
 import { PageShell } from '../components/layout/PageShell';
 import { Badge } from '../components/ui/Badge';
 import { Button } from '../components/ui/Button';
 import { Card, CardHeader, CardBody } from '../components/ui/Card';
+import { Input } from '../components/ui/Input';
 import { Skeleton, SkeletonText, SkeletonTableRows } from '../components/ui/Skeleton';
 import { formatCurrency, formatDate, formatTimeLeft, getStatusConfig, getGameConfig, getTeamSizeLabel } from '../lib/utils';
 import { useAuth } from '../context/AuthContext';
 import { useNotification } from '../context/NotificationContext';
 import { useSiteSettings } from '../context/SiteSettingsContext';
-import { ApiError, dashboardsApi, tournamentsApi, type LeaderboardEntryApi, type TournamentTeam } from '../lib/api';
+import { ApiError, dashboardsApi, tournamentsApi, type LeaderboardEntryApi, type TournamentMatchPlanRowApi, type TournamentTeam } from '../lib/api';
 import { openCashfreeCheckout } from '../lib/cashfree';
 import type { Tournament } from '../types/database';
 
@@ -34,32 +35,32 @@ function getBadgeTone(index: number) {
 }
 
 function PrizeRankMark({ rank }: { rank: number }) {
-  const iconClass = 'h-4 w-4 shrink-0';
+  const iconClass = 'h-5 w-5 shrink-0';
   if (rank === 1) {
     return (
-      <span className="inline-flex items-center gap-2 rank-gold text-base">
+      <span className="inline-flex items-center gap-2 text-base font-bold text-gold-300">
         <Crown className={iconClass} strokeWidth={2.5} />
-        <span>#{rank}</span>
+        <span>Winner</span>
       </span>
     );
   }
   if (rank === 2) {
     return (
-      <span className="inline-flex items-center gap-2 rank-silver">
+      <span className="inline-flex items-center gap-2 text-base font-bold text-slate-200">
         <Medal className={iconClass} strokeWidth={2.5} />
-        <span>#{rank}</span>
+        <span>1st Runner-Up</span>
       </span>
     );
   }
   if (rank === 3) {
     return (
-      <span className="inline-flex items-center gap-2 rank-bronze">
+      <span className="inline-flex items-center gap-2 text-base font-bold text-amber-300">
         <Award className={iconClass} strokeWidth={2.5} />
-        <span>#{rank}</span>
+        <span>2nd Runner-Up</span>
       </span>
     );
   }
-  return <span className="text-slate-400">#{rank}</span>;
+  return <span className="text-base font-bold text-slate-300">Rank {rank}</span>;
 }
 
 async function verifyTournamentPaymentWithRetry(
@@ -97,17 +98,31 @@ export function TournamentDetailPage() {
   const [tournament, setTournament] = useState<Tournament | null>(null);
   const [teams, setTeams] = useState<TournamentTeam[]>([]);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntryApi[]>([]);
+  const [matchPlan, setMatchPlan] = useState<TournamentMatchPlanRowApi[]>([]);
+  const [playerTeamsData, setPlayerTeamsData] = useState<Awaited<ReturnType<typeof dashboardsApi.playerTeams>> | null>(null);
   const [isRegistered, setIsRegistered] = useState(false);
   const [registrationChecked, setRegistrationChecked] = useState(false);
   const [registering, setRegistering] = useState(false);
+  const [promoCode, setPromoCode] = useState('');
   const [loading, setLoading] = useState(true);
+  const trackedSponsorIdsRef = useRef<Set<string>>(new Set());
+
+  const teamLogoById = teams.reduce<Record<string, string>>((acc, team) => {
+    if (team.logo_url) acc[team.id] = team.logo_url;
+    return acc;
+  }, {});
 
   const handleRegisterTeam = async () => {
     if (!id || !tournament || !profile || (profile.role !== 'player' && profile.role !== 'captain')) return;
+    if (joinDisabledReason) {
+      notify('warning', 'Registration blocked', joinDisabledReason);
+      return;
+    }
     const baseAmount = tournament.entry_fee;
     const feePercent = siteSettings.gst_enabled ? Number(siteSettings.gst_percentage || 0) : 0;
     const feeAmount = Math.round(baseAmount * (feePercent / 100));
     const totalPayable = baseAmount + feeAmount;
+    const normalizedPromoCode = promoCode.trim().toUpperCase();
 
     // Optimistic: flip the registered flag immediately for free/wallet paths
     const isFreeOrWallet = tournament.entry_fee <= 0 || (profile.wallet_balance ?? 0) >= totalPayable;
@@ -146,15 +161,51 @@ export function TournamentDetailPage() {
             payment_method?: 'wallet' | 'cashfree' | 'free';
             payment_transaction_id?: string;
             cashfree_order_id?: string;
+            promo_code?: string;
           }
         | undefined;
 
       if (tournament.entry_fee <= 0) {
         registerPayload = { payment_method: 'free' };
       } else if ((profile.wallet_balance ?? 0) >= totalPayable) {
-        registerPayload = { payment_method: 'wallet' };
+        registerPayload = { payment_method: 'wallet', promo_code: normalizedPromoCode || undefined };
       } else {
-        const order = await dashboardsApi.createTournamentPaymentOrder(id);
+        if (normalizedPromoCode && (profile.wallet_balance ?? 0) > 0) {
+          try {
+            const confirmed = await dashboardsApi.registerPlayerTournament(id, {
+              payment_method: 'wallet',
+              promo_code: normalizedPromoCode,
+            });
+            setIsRegistered(true);
+            setRegistrationChecked(true);
+            await refreshProfile();
+            const detail = confirmed.invoice_number
+              ? `${confirmed.detail} Invoice ${confirmed.invoice_number} has been emailed to you.`
+              : confirmed.detail;
+            notify('success', 'Registration confirmed', detail);
+            return;
+          } catch (walletError) {
+            const message = walletError instanceof Error ? walletError.message : '';
+            if (!/insufficient wallet balance/i.test(message)) {
+              throw walletError;
+            }
+          }
+        }
+        const order = await dashboardsApi.createTournamentPaymentOrder(id, { promo_code: normalizedPromoCode || undefined });
+        if (order.requires_payment === false) {
+          const confirmed = await dashboardsApi.registerPlayerTournament(id, {
+            payment_method: 'promo',
+            promo_code: normalizedPromoCode,
+          });
+          setIsRegistered(true);
+          setRegistrationChecked(true);
+          await refreshProfile();
+          notify('success', 'Registration confirmed', confirmed.detail);
+          return;
+        }
+        if (!order.transaction_id || !order.order_id || !order.payment_session_id) {
+          throw new Error('Payment order could not be created.');
+        }
         try {
           await openCashfreeCheckout({
             paymentSessionId: order.payment_session_id,
@@ -219,11 +270,15 @@ export function TournamentDetailPage() {
       setRegistrationChecked(!(user && (profile?.role === 'player' || profile?.role === 'captain')));
       try {
         const tournamentData = await tournamentsApi.detail(id);
-        const [teamsResult, leaderboardResult, registrationsResult] = await Promise.allSettled([
+        const [teamsResult, leaderboardResult, matchPlanResult, registrationsResult, playerTeamsResult] = await Promise.allSettled([
           tournamentsApi.teams(id),
           tournamentsApi.leaderboard(id),
+          tournamentsApi.matchPlan(id),
           user && (profile?.role === 'player' || profile?.role === 'captain')
             ? dashboardsApi.playerTournaments()
+            : Promise.resolve(null),
+          user && (profile?.role === 'player' || profile?.role === 'captain')
+            ? dashboardsApi.playerTeams()
             : Promise.resolve(null),
         ]);
 
@@ -231,6 +286,7 @@ export function TournamentDetailPage() {
         setTournament(tournamentData);
         setTeams(teamsResult.status === 'fulfilled' ? teamsResult.value : []);
         setLeaderboard(leaderboardResult.status === 'fulfilled' ? leaderboardResult.value : []);
+        setMatchPlan(matchPlanResult.status === 'fulfilled' ? matchPlanResult.value.results : []);
         if (registrationsResult.status === 'fulfilled' && registrationsResult.value) {
           setIsRegistered(
             registrationsResult.value.registered.some((entry) => entry.tournament.id === id)
@@ -238,12 +294,19 @@ export function TournamentDetailPage() {
         } else {
           setIsRegistered(false);
         }
+        if (playerTeamsResult.status === 'fulfilled' && playerTeamsResult.value) {
+          setPlayerTeamsData(playerTeamsResult.value);
+        } else {
+          setPlayerTeamsData(null);
+        }
       } catch {
         if (!active) return;
         setTournament(null);
         setTeams([]);
         setLeaderboard([]);
+        setMatchPlan([]);
         setIsRegistered(false);
+        setPlayerTeamsData(null);
       } finally {
         if (active) {
           setLoading(false);
@@ -258,6 +321,26 @@ export function TournamentDetailPage() {
       active = false;
     };
   }, [id, user, profile?.role]);
+
+  useEffect(() => {
+    if (!id || !tournament?.sponsor_slots?.length) return;
+    const visible = tournament.sponsor_slots.filter((slot) => slot.is_visible_now);
+    if (visible.length === 0) return;
+
+    const untracked = visible.filter((slot) => !trackedSponsorIdsRef.current.has(slot.id));
+    if (untracked.length === 0) return;
+
+    untracked.forEach((slot) => trackedSponsorIdsRef.current.add(slot.id));
+    Promise.allSettled(
+      untracked.map((slot) =>
+        tournamentsApi.trackSponsorImpression(id, slot.id, {
+          referrer: typeof window !== 'undefined' ? window.location.pathname : undefined,
+        })
+      )
+    ).catch(() => {
+      // no-op: impression tracking is best-effort
+    });
+  }, [id, tournament?.sponsor_slots]);
 
   if (loading) {
     return (
@@ -321,6 +404,7 @@ export function TournamentDetailPage() {
         amount: amount as number,
       })).sort((a, b) => a.rank - b.rank)
     : [];
+  const visibleSponsors = (tournament.sponsor_slots ?? []).filter((slot) => slot.is_visible_now);
 
   const tabs: { key: Tab; label: string }[] = [
     { key: 'overview', label: 'Overview' },
@@ -333,6 +417,27 @@ export function TournamentDetailPage() {
   const entryFeePercent = siteSettings.gst_enabled ? Number(siteSettings.gst_percentage || 0) : 0;
   const entryFeeAmount = Math.round(entryBaseAmount * (entryFeePercent / 100));
   const entryGrandTotal = entryBaseAmount + entryFeeAmount;
+  const requiredParticipants = tournament.team_size === 'solo' ? 1 : tournament.team_size === 'duo' ? 2 : 4;
+  const joinRuleText =
+    tournament.team_size === 'solo'
+      ? 'Solo players can join directly.'
+      : tournament.team_size === 'duo'
+        ? 'A full 2-player team is required to join.'
+        : 'A full 4-player team is required to join.';
+  const captainTeams = (playerTeamsData?.teams ?? []).filter((team) => team.is_captain);
+  const hasValidCaptainTeam = captainTeams.some((team) => team.member_count === requiredParticipants);
+  const joinDisabledReason = (() => {
+    if (!user || (profile?.role !== 'player' && profile?.role !== 'captain')) return null;
+    if (isRegistered) return null;
+    if (tournament.team_size === 'solo') return null;
+    if (captainTeams.length === 0) {
+      return 'You must be a team captain to join Duo/Squad tournaments.';
+    }
+    if (!hasValidCaptainTeam) {
+      return `Your captain team must have exactly ${requiredParticipants} confirmed players for this tournament mode.`;
+    }
+    return null;
+  })();
 
   return (
     <PageShell variant="public">
@@ -408,6 +513,70 @@ export function TournamentDetailPage() {
 
                 <Card>
                   <CardHeader>
+                    <h2 className="font-display text-lg font-bold text-white">Match Format & Maps</h2>
+                  </CardHeader>
+                  <CardBody className="space-y-3">
+                    <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2">
+                      <p className="text-xs text-cyan-300 font-semibold">{joinRuleText}</p>
+                    </div>
+                    <p className="text-sm text-slate-300">
+                      {tournament.game === 'bgmi' ? 'BGMI format' : 'Free Fire format'}: {tournament.required_match_count ?? matchPlan.length} matches.
+                    </p>
+                    <div className="space-y-2">
+                      {(matchPlan.length > 0 ? matchPlan : (tournament.map_rotation ?? []).map((mapName, i) => ({
+                        match_id: `fallback-${i + 1}`,
+                        match_number: i + 1,
+                        round: i + 1,
+                        map: mapName,
+                        status: 'scheduled' as const,
+                        scheduled_at: null,
+                        started_at: null,
+                        ended_at: null,
+                      }))).map((match) => (
+                        <div key={match.match_id} className="flex items-center justify-between rounded-lg border border-arena-border bg-arena-surface/40 px-3 py-2">
+                          <span className="text-sm text-white">Match {match.match_number}</span>
+                          <span className="text-sm text-gold-300 font-semibold">{match.map}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </CardBody>
+                </Card>
+
+                {visibleSponsors.length > 0 && (
+                  <Card>
+                    <CardHeader>
+                      <h2 className="font-display text-lg font-bold text-white">Tournament Partners</h2>
+                    </CardHeader>
+                    <CardBody>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {visibleSponsors.map((slot) => (
+                          <a
+                            key={slot.id}
+                            href={slot.click_url || '#'}
+                            target={slot.click_url ? '_blank' : undefined}
+                            rel={slot.click_url ? 'noreferrer noopener' : undefined}
+                            className="group flex items-center gap-3 rounded-lg border border-arena-border bg-arena-surface/40 p-3 transition-colors hover:border-gold-400/40"
+                          >
+                            <img
+                              src={slot.image_url}
+                              alt={slot.sponsor_name}
+                              className="h-10 w-10 rounded-md object-cover border border-arena-border/70 bg-arena-surface"
+                              loading="lazy"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-white truncate">{slot.sponsor_name}</p>
+                              <p className="text-2xs text-slate-500 truncate">{slot.slot_name}</p>
+                            </div>
+                            {slot.click_url && <ExternalLink size={14} className="ml-auto text-slate-500 group-hover:text-gold-300" />}
+                          </a>
+                        ))}
+                      </div>
+                    </CardBody>
+                  </Card>
+                )}
+
+                <Card>
+                  <CardHeader>
                     <h2 className="font-display text-lg font-bold text-white">Prize Distribution</h2>
                   </CardHeader>
                   <CardBody className="p-0">
@@ -475,9 +644,18 @@ export function TournamentDetailPage() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {teams.map((team, i) => (
                     <div key={team.id} className="flex items-center gap-3 p-3 arena-card">
-                      <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-slate-700 to-slate-800 flex items-center justify-center text-sm font-bold text-slate-300 flex-shrink-0">
-                        {team.name[0]}
-                      </div>
+                      {team.logo_url ? (
+                        <img
+                          src={team.logo_url}
+                          alt={`${team.name} logo`}
+                          className="w-9 h-9 rounded-lg border border-arena-border/70 object-cover bg-arena-surface flex-shrink-0"
+                          loading="lazy"
+                        />
+                      ) : (
+                        <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-slate-700 to-slate-800 flex items-center justify-center text-sm font-bold text-slate-300 flex-shrink-0">
+                          {team.name[0]}
+                        </div>
+                      )}
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-white truncate">{team.name}</p>
                         <p className="text-2xs text-slate-500">Slot #{i + 1} • Confirmed</p>
@@ -542,7 +720,16 @@ export function TournamentDetailPage() {
                               </td>
                               <td className="px-5 py-3">
                                 <span className="arena-team-cell">
-                                  <span className={`arena-team-badge${getBadgeTone(i)}`}>{getTeamCode(row.team_name)}</span>
+                                  {teamLogoById[row.team_id] ? (
+                                    <img
+                                      src={teamLogoById[row.team_id]}
+                                      alt={`${row.team_name} logo`}
+                                      className="w-9 h-9 rounded-lg border border-arena-border/70 object-cover bg-arena-surface flex-shrink-0"
+                                      loading="lazy"
+                                    />
+                                  ) : (
+                                    <span className={`arena-team-badge${getBadgeTone(i)}`}>{getTeamCode(row.team_name)}</span>
+                                  )}
                                   <span>
                                     <span className="arena-team-main">{row.team_name}</span>
                                     <span className="arena-team-sub">Ranked squad</span>
@@ -593,10 +780,14 @@ export function TournamentDetailPage() {
                         icon={<ChevronRight size={18} />}
                         iconPosition="right"
                         loading={registering}
+                        disabled={Boolean(joinDisabledReason)}
+                        title={joinDisabledReason ?? ''}
                         onClick={handleRegisterTeam}
                       >
                         {tournament.entry_fee === 0
-                          ? 'Register Team — FREE'
+                          ? tournament.team_size === 'solo'
+                            ? 'Register Solo — FREE'
+                            : 'Register Team — FREE'
                           : (profile?.wallet_balance ?? 0) >= entryGrandTotal
                             ? `Pay via Wallet — ${formatCurrency(entryGrandTotal)}`
                             : `Pay via Cashfree — ${formatCurrency(entryGrandTotal)}`}
@@ -620,8 +811,22 @@ export function TournamentDetailPage() {
                     Tournament Ended
                   </Button>
                 )}
+                {joinDisabledReason && tournament.status === 'open' && (
+                  <p className="mt-3 text-xs text-warning-400">{joinDisabledReason}</p>
+                )}
+                <p className="mt-2 text-xs text-slate-500">{joinRuleText}</p>
                 {tournament.entry_fee > 0 && tournament.status === 'open' && (
                   <div className="mt-4 rounded-xl border border-arena-border bg-arena-bg/60 p-3 space-y-2">
+                    {!isRegistered && user && (profile?.role === 'player' || profile?.role === 'captain') && (
+                      <Input
+                        label="Promo Code"
+                        value={promoCode}
+                        onChange={(event) => setPromoCode(event.target.value.toUpperCase())}
+                        placeholder="SEASON25"
+                        icon={<TicketPercent size={16} />}
+                        hint="Optional entry fee coupon."
+                      />
+                    )}
                     <p className="text-2xs uppercase tracking-[0.16em] text-cyan-300">Pricing Summary</p>
                     <div className="flex items-center justify-between text-sm">
                       <span className="text-slate-400">Original Amount</span>
@@ -649,6 +854,11 @@ export function TournamentDetailPage() {
               <CardBody className="space-y-3 pt-0">
                 {[
                   { icon: <Users size={16} />, label: 'Format', value: getTeamSizeLabel(tournament.team_size) },
+                  {
+                    icon: <Trophy size={16} />,
+                    label: 'Matches',
+                    value: `${tournament.required_match_count ?? matchPlan.length}`,
+                  },
                   { icon: <Trophy size={16} />, label: 'Total Slots', value: `${tournament.total_slots} teams` },
                   {
                     icon: <Users size={16} />,

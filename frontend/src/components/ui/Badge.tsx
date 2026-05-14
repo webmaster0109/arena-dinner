@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-type BadgeVariant = 'gold' | 'cyan' | 'success' | 'warning' | 'danger' | 'neutral' | 'bgmi' | 'freefire';
+type BadgeVariant = 'gold' | 'cyan' | 'success' | 'warning' | 'danger' | 'neutral' | 'bgmi' | 'freefire' | 'codmobile';
 
 interface BadgeProps {
   variant?: BadgeVariant;
@@ -19,6 +19,7 @@ const variantClasses: Record<BadgeVariant, string> = {
   neutral: 'bg-slate-700/50 text-slate-300 border border-slate-600/30',
   bgmi: 'bg-gold-500/20 text-gold-300 border border-gold-500/40',
   freefire: 'bg-orange-500/20 text-orange-300 border border-orange-500/40',
+  codmobile: 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40',
 };
 
 const dotClasses: Record<BadgeVariant, string> = {
@@ -30,6 +31,7 @@ const dotClasses: Record<BadgeVariant, string> = {
   neutral: 'bg-slate-400',
   bgmi: 'bg-gold-400',
   freefire: 'bg-orange-400',
+  codmobile: 'bg-cyan-400',
 };
 
 export function Badge({ variant = 'neutral', children, size = 'sm', dot = false, className = '' }: BadgeProps) {

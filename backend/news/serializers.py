@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.utils import timezone
 from django.utils.text import slugify
 from rest_framework import serializers
@@ -18,8 +19,22 @@ def _build_unique_slug(title: str, exclude_id=None) -> str:
     return candidate
 
 
+def _absolute_news_url(slug: str) -> str:
+    app_base = getattr(settings, "APP_BASE_URL", "http://localhost:5173").rstrip("/")
+    return f"{app_base}/news/{slug}"
+
+
+def _clean_tag(value: object) -> str:
+    tag = str(value or "").strip().lower()
+    tag = slugify(tag).replace("-", " ")
+    return " ".join(tag.split())[:32]
+
+
 class NewsPostSerializer(serializers.ModelSerializer):
     author_username = serializers.CharField(source="author.username", read_only=True)
+    category_label = serializers.CharField(source="get_category_display", read_only=True)
+    content_type_label = serializers.CharField(source="get_content_type_display", read_only=True)
+    seo = serializers.SerializerMethodField()
 
     class Meta:
         model = NewsPost
@@ -31,9 +46,18 @@ class NewsPostSerializer(serializers.ModelSerializer):
             "content",
             "cover_image_url",
             "category",
+            "category_label",
+            "content_type",
+            "content_type_label",
+            "tags",
             "source_name",
             "source_url",
             "read_time_minutes",
+            "seo_title",
+            "seo_description",
+            "canonical_url",
+            "share_image_url",
+            "seo",
             "is_published",
             "published_at",
             "author_username",
@@ -48,6 +72,26 @@ class NewsPostSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def get_seo(self, obj: NewsPost) -> dict:
+        title = (obj.seo_title or obj.title).strip()
+        description = (obj.seo_description or obj.excerpt).strip()
+        canonical_url = (obj.canonical_url or _absolute_news_url(obj.slug)).strip()
+        image_url = (obj.share_image_url or obj.cover_image_url or "").strip() or None
+        return {
+            "title": title,
+            "description": description,
+            "canonical_url": canonical_url,
+            "image_url": image_url,
+            "type": "article",
+            "content_type": obj.content_type,
+            "content_type_label": obj.get_content_type_display(),
+            "category": obj.category,
+            "category_label": obj.get_category_display(),
+            "tags": obj.tags if isinstance(obj.tags, list) else [],
+            "published_at": obj.published_at,
+            "updated_at": obj.updated_at,
+        }
+
 
 class NewsPostCreateUpdateSerializer(serializers.ModelSerializer):
     class Meta:
@@ -58,9 +102,15 @@ class NewsPostCreateUpdateSerializer(serializers.ModelSerializer):
             "content",
             "cover_image_url",
             "category",
+            "content_type",
+            "tags",
             "source_name",
             "source_url",
             "read_time_minutes",
+            "seo_title",
+            "seo_description",
+            "canonical_url",
+            "share_image_url",
             "is_published",
             "published_at",
         ]
@@ -81,6 +131,45 @@ class NewsPostCreateUpdateSerializer(serializers.ModelSerializer):
         value = value.strip()
         if not value:
             raise serializers.ValidationError("Content is required.")
+        return value
+
+    def validate_read_time_minutes(self, value):
+        if value < 1 or value > 120:
+            raise serializers.ValidationError("Read time must be between 1 and 120 minutes.")
+        return value
+
+    def validate_tags(self, value):
+        if value in (None, ""):
+            return []
+        if not isinstance(value, list):
+            raise serializers.ValidationError("Tags must be a list.")
+
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            tag = _clean_tag(item)
+            if not tag or tag in seen:
+                continue
+            cleaned.append(tag)
+            seen.add(tag)
+            if len(cleaned) >= 12:
+                break
+        return cleaned
+
+    def validate_seo_title(self, value):
+        if value in (None, ""):
+            return None
+        value = value.strip()
+        if len(value) > 70:
+            raise serializers.ValidationError("SEO title must be 70 characters or fewer.")
+        return value
+
+    def validate_seo_description(self, value):
+        if value in (None, ""):
+            return None
+        value = value.strip()
+        if len(value) > 180:
+            raise serializers.ValidationError("SEO description must be 180 characters or fewer.")
         return value
 
     def create(self, validated_data):
@@ -105,7 +194,21 @@ class NewsPostCreateUpdateSerializer(serializers.ModelSerializer):
             instance.slug = _build_unique_slug(title, exclude_id=instance.id)
             instance.title = title
 
-        for field in ("excerpt", "content", "cover_image_url", "category", "source_name", "source_url", "read_time_minutes"):
+        for field in (
+            "excerpt",
+            "content",
+            "cover_image_url",
+            "category",
+            "content_type",
+            "tags",
+            "source_name",
+            "source_url",
+            "read_time_minutes",
+            "seo_title",
+            "seo_description",
+            "canonical_url",
+            "share_image_url",
+        ):
             if field in validated_data:
                 value = validated_data[field]
                 if isinstance(value, str):

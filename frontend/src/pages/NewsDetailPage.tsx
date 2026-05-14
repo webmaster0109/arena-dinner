@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, CalendarDays, Clock3, ExternalLink } from 'lucide-react';
 import { PageShell } from '../components/layout/PageShell';
 import { Skeleton, SkeletonText } from '../components/ui/Skeleton';
+import { SeoMeta } from '../components/seo/SeoMeta';
 import { newsApi, type NewsPost } from '../lib/api';
 
 const CATEGORY_LABELS: Record<NewsPost['category'], string> = {
@@ -116,6 +117,29 @@ export function NewsDetailPage() {
 
   return (
     <PageShell variant="public">
+      <SeoMeta
+        title={post.seo?.title || post.title}
+        description={post.seo?.description || post.excerpt}
+        canonicalUrl={post.seo?.canonical_url}
+        imageUrl={post.seo?.image_url || post.share_image_url || post.cover_image_url}
+        type="article"
+        publishedAt={post.published_at}
+        updatedAt={post.updated_at}
+        tags={post.tags}
+        jsonLd={{
+          '@context': 'https://schema.org',
+          '@type': 'Article',
+          headline: post.seo?.title || post.title,
+          description: post.seo?.description || post.excerpt,
+          image: post.seo?.image_url || post.share_image_url || post.cover_image_url || undefined,
+          datePublished: post.published_at || undefined,
+          dateModified: post.updated_at,
+          author: post.author_username ? { '@type': 'Person', name: post.author_username } : undefined,
+          articleSection: post.content_type_label,
+          keywords: post.tags.join(', '),
+          mainEntityOfPage: post.seo?.canonical_url || `${window.location.origin}/news/${post.slug}`,
+        }}
+      />
       <article className="min-h-screen bg-arena-bg bg-[radial-gradient(circle_at_12%_15%,rgba(245,158,11,0.12),transparent_40%),radial-gradient(circle_at_86%_2%,rgba(14,165,233,0.1),transparent_35%)]">
         <div className="max-w-4xl mx-auto px-6 py-12 space-y-8">
           <Link to="/news" className="inline-flex items-center gap-2 text-sm text-slate-400 hover:text-white">
@@ -126,7 +150,10 @@ export function NewsDetailPage() {
           <header className="space-y-4">
             <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
               <span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-2xs font-bold uppercase tracking-[0.18em] text-cyan-200">
-                {CATEGORY_LABELS[post.category] ?? 'General'}
+                {post.category_label || CATEGORY_LABELS[post.category] || 'General'}
+              </span>
+              <span className="rounded-full border border-gold-400/25 bg-gold-400/10 px-3 py-1 text-2xs font-bold uppercase tracking-[0.18em] text-gold-200">
+                {post.content_type_label}
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <CalendarDays size={14} />
@@ -154,6 +181,19 @@ export function NewsDetailPage() {
                 </a>
               ) : null}
             </div>
+            {post.tags.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {post.tags.map((tag) => (
+                  <Link
+                    key={tag}
+                    to={`/news?tag=${encodeURIComponent(tag)}`}
+                    className="rounded-full border border-arena-border bg-arena-surface/70 px-3 py-1 text-xs text-slate-300 hover:border-cyan-400/50 hover:text-white"
+                  >
+                    #{tag}
+                  </Link>
+                ))}
+              </div>
+            ) : null}
           </header>
 
           {post.cover_image_url ? (

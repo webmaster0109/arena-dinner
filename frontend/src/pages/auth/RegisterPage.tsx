@@ -1,9 +1,11 @@
 import { useState, useEffect } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { Mail, Lock, User, Gamepad2, Gift, ShieldCheck } from 'lucide-react';
+import { Mail, Lock, User, Gamepad2, Gift, ShieldCheck, Calendar, Eye, EyeOff } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { Input, Select } from '../../components/ui/Input';
 import { GoogleAuthButton } from '../../components/auth/GoogleAuthButton';
+import { FacebookAuthButton } from '../../components/auth/FacebookAuthButton';
+import { DiscordAuthButton } from '../../components/auth/DiscordAuthButton';
 import { PageShell } from '../../components/layout/PageShell';
 import { BrandLockup } from '../../components/layout/BrandLockup';
 import { useNotification } from '../../context/NotificationContext';
@@ -22,10 +24,13 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { notify } = useNotification();
-  const { signIn, signInWithGoogle, signOut } = useAuth();
+  const { signIn, signInWithGoogle, signInWithFacebook, signInWithDiscord, signOut } = useAuth();
   const { settings } = useSiteSettings();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [otpStep, setOtpStep] = useState(false);
   const [otp, setOtp] = useState('');
   const [otpExpiresInMinutes, setOtpExpiresInMinutes] = useState<number | null>(null);
@@ -35,6 +40,9 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
     password: '',
     username: '',
     role: (intendedRole ?? 'player') as UserRole,
+    full_name: '',
+    dob: '',
+    gender: '' as '' | 'male' | 'female' | 'other' | 'prefer_not_to_say',
     bgmi_uid: '',
     ff_uid: '',
   });
@@ -63,6 +71,12 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
       return;
     }
 
+    if (form.password !== confirmPassword) {
+      setError('Passwords do not match.');
+      setLoading(false);
+      return;
+    }
+
     try {
       const selectedRole = intendedRole ?? (form.role === 'organizer' ? 'organizer' : 'player');
 
@@ -73,6 +87,9 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
             password: form.password,
             username: form.username,
             role: selectedRole,
+            full_name: form.full_name.trim() || undefined,
+            dob: form.dob || undefined,
+            gender: form.gender || undefined,
             bgmi_uid: form.bgmi_uid || undefined,
             ff_uid: form.ff_uid || undefined,
             referral_code: refCode.trim() || undefined,
@@ -95,6 +112,9 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
           password: form.password,
           username: form.username,
           role: selectedRole,
+          full_name: form.full_name.trim() || undefined,
+          dob: form.dob || undefined,
+          gender: form.gender || undefined,
           bgmi_uid: form.bgmi_uid || undefined,
           ff_uid: form.ff_uid || undefined,
           referral_code: refCode.trim() || undefined,
@@ -130,6 +150,9 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
         password: form.password,
         username: form.username,
         role: selectedRole,
+        full_name: form.full_name.trim() || undefined,
+        dob: form.dob || undefined,
+        gender: form.gender || undefined,
         bgmi_uid: form.bgmi_uid || undefined,
         ff_uid: form.ff_uid || undefined,
         referral_code: refCode.trim() || undefined,
@@ -168,6 +191,55 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
     }
   };
 
+  const handleFacebookRegister = async (accessToken: string) => {
+    setError('');
+    setLoading(true);
+    try {
+      const selectedRole = intendedRole ?? (form.role === 'organizer' ? 'organizer' : 'player');
+      const session = await signInWithFacebook({
+        access_token: accessToken,
+        role: selectedRole,
+        referral_code: refCode.trim() || undefined,
+      });
+
+      if (intendedRole && session.profile.role !== intendedRole) {
+        await signOut();
+        throw new Error('Account role mismatch. Please use the correct registration page.');
+      }
+
+      notify('success', 'Account created!', `Welcome to ${websiteName} via Facebook.`);
+      if (session.profile.role === 'organizer') navigate('/org/dashboard');
+      else navigate('/dashboard');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDiscordRegister = async (code: string, redirectUri: string) => {
+    setError('');
+    setLoading(true);
+    try {
+      const selectedRole = intendedRole ?? (form.role === 'organizer' ? 'organizer' : 'player');
+      const session = await signInWithDiscord({
+        code,
+        redirect_uri: redirectUri,
+        role: selectedRole,
+        referral_code: refCode.trim() || undefined,
+      });
+
+      if (intendedRole && session.profile.role !== intendedRole) {
+        await signOut();
+        throw new Error('Account role mismatch. Please use the correct registration page.');
+      }
+
+      notify('success', 'Account created!', `Welcome to ${websiteName} via Discord.`);
+      if (session.profile.role === 'organizer') navigate('/org/dashboard');
+      else navigate('/dashboard');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const title = intendedRole === 'organizer' ? 'Create organizer account' : intendedRole === 'player' ? 'Create player account' : 'Create account';
   const subtitle = intendedRole === 'organizer'
     ? 'Register as tournament organizer'
@@ -194,7 +266,15 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
           <h1 className="font-display text-3xl font-bold text-white mb-1">{title}</h1>
           <p className="text-slate-400 text-sm mb-6">{subtitle}</p>
 
-          <GoogleAuthButton text="signup_with" onCredential={handleGoogleRegister} disabled={loading} />
+          <div className="space-y-3">
+            <GoogleAuthButton text="signup_with" onCredential={handleGoogleRegister} disabled={loading} />
+            {settings.facebook_auth_enabled && (
+              <FacebookAuthButton label="Sign up with Facebook" onAccessToken={handleFacebookRegister} disabled={loading} />
+            )}
+            {settings.discord_auth_enabled && (
+              <DiscordAuthButton label="Sign up with Discord" onCode={handleDiscordRegister} disabled={loading} />
+            )}
+          </div>
           <div className="my-5 flex items-center gap-3">
             <div className="h-px flex-1 bg-arena-border" />
             <span className="text-[11px] uppercase tracking-[0.12em] text-slate-500">or register with email</span>
@@ -254,13 +334,74 @@ export function RegisterPage({ intendedRole }: RegisterPageProps) {
 
             <Input
               label="Password"
-              type="password"
+              type={showPassword ? 'text' : 'password'}
               placeholder="Min. 8 characters"
               value={form.password}
               onChange={(e) => updateForm('password', e.target.value)}
               icon={<Lock size={16} />}
+              endAdornment={(
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((p) => !p)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="rounded text-slate-500 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-500/70"
+                >
+                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              )}
               required
             />
+
+            <Input
+              label="Confirm Password"
+              type={showConfirmPassword ? 'text' : 'password'}
+              placeholder="Re-enter your password"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              icon={<Lock size={16} />}
+              endAdornment={(
+                <button
+                  type="button"
+                  onClick={() => setShowConfirmPassword((p) => !p)}
+                  aria-label={showConfirmPassword ? 'Hide password' : 'Show password'}
+                  className="rounded text-slate-500 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-gold-500/70"
+                >
+                  {showConfirmPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              )}
+              required
+            />
+
+            <div className="border-t border-arena-border pt-4 space-y-4">
+              <p className="arena-label">Personal Info</p>
+              <Input
+                label="Full Name"
+                placeholder="Your legal / real name"
+                value={form.full_name}
+                onChange={(e) => updateForm('full_name', e.target.value)}
+                icon={<User size={16} />}
+              />
+              <div className="grid grid-cols-2 gap-4">
+                <Input
+                  label="Date of Birth"
+                  type="date"
+                  value={form.dob}
+                  onChange={(e) => updateForm('dob', e.target.value)}
+                  icon={<Calendar size={16} />}
+                />
+                <Select
+                  label="Gender"
+                  value={form.gender}
+                  onChange={(e) => updateForm('gender', e.target.value)}
+                  options={[
+                    { value: '', label: 'Prefer not to say' },
+                    { value: 'male', label: 'Male' },
+                    { value: 'female', label: 'Female' },
+                    { value: 'other', label: 'Other' },
+                  ]}
+                />
+              </div>
+            </div>
 
             <div className="border-t border-arena-border pt-4">
               <p className="arena-label mb-3">Game UIDs (optional)</p>

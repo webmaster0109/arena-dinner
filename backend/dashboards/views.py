@@ -1,11 +1,15 @@
 import logging
+import csv
 import re
+from io import StringIO
 from datetime import timedelta
+from decimal import Decimal
 from urllib.parse import urlparse, urlunparse
 from django.contrib.postgres.search import SearchQuery, SearchRank, TrigramSimilarity
 from django.db import IntegrityError, transaction as db_transaction
-from django.db.models import Count, Exists, ExpressionWrapper, F, FloatField, OuterRef, Q, Sum
+from django.db.models import Count, Exists, ExpressionWrapper, F, FloatField, OuterRef, Q, Subquery, Sum
 from django.conf import settings
+from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.text import slugify
 from rest_framework import permissions, serializers, status
@@ -15,6 +19,8 @@ from rest_framework.views import APIView
 from accounts.models import User
 from accounts.wallets import WalletError, credit_wallet, debit_wallet
 from config.email_events import (
+    render_promotional_email_html,
+    send_promotional_email,
     send_entry_fee_paid_email,
     send_low_balance_alert_email,
     send_payout_failed_email,
@@ -25,7 +31,13 @@ from config.email_events import (
 )
 from config.observability import get_observability_snapshot, incr_counter, observe_event
 from config.rate_limits import hit_rate_limit, reject_response_for_rule
-from payments.invoicing import calculate_payment_pricing, generate_and_send_invoice_for_transaction
+from payments.invoicing import (
+    calculate_payment_pricing,
+    generate_and_send_invoice_for_transaction,
+    render_payment_invoice_pdf,
+    render_payout_receipt_pdf,
+    render_wallet_statement_pdf,
+)
 from payments.services import (
     CashfreePayoutError,
     CashfreeServiceError,
@@ -33,8 +45,11 @@ from payments.services import (
     get_cashfree_payout_service,
     get_cashfree_service,
 )
+from push_notifications.services import queue_web_push_for_notifications
 from tournaments.models import (
+    MatchResult,
     Notification,
+    PaymentInvoice,
     Registration,
     Team,
     TeamJoinInvitation,
@@ -46,16 +61,46 @@ from tournaments.models import (
     WithdrawalAuditLog,
     WithdrawalRequest,
 )
+from tournaments.match_plan import (
+    MatchPlanError,
+    build_tournament_match_plan_rows,
+    get_map_rotation_for_game,
+    get_required_match_count_for_game,
+    sync_tournament_match_plan,
+)
+from tournaments.notification_cache import invalidate_unread_cache
 from tournaments.serializers import TournamentSerializer, WithdrawalRequestSerializer
-from .models import CaptaincyRequest, PlatformSetting
+from .models import (
+    AdminNotificationDelivery,
+    AdminNotificationDispatch,
+    CaptaincyRequest,
+    PaymentRiskReview,
+    PlatformSetting,
+    PromoCode,
+    PromoRedemption,
+    PromotionalEmailCampaign,
+    PromotionalEmailDelivery,
+)
+from .risk_engine import evaluate_prize_payout_risk, evaluate_withdrawal_risk
+from .promotions import (
+    build_promo_application_for_campaigns,
+    finalize_promo_redemption,
+    promo_application_from_metadata,
+)
 from .read_models import (
     get_admin_finance_snapshot_response,
     get_organizer_dashboard_snapshot_response,
     get_player_dashboard_snapshot_response,
 )
+from .reputation import build_player_reputation_payload
 
 TEAM_MIN_MEMBERS = 2
 TEAM_MAX_MEMBERS = 5
+TOURNAMENT_REQUIRED_PARTICIPANTS = {
+    Tournament.TeamSize.SOLO: 1,
+    Tournament.TeamSize.DUO: 2,
+    Tournament.TeamSize.SQUAD: 4,
+}
 WITHDRAW_MIN_AMOUNT = 30000
 WITHDRAW_MAX_AMOUNT = 1_000_000
 WITHDRAW_MAX_DAILY_AMOUNT = 1_000_000
@@ -139,6 +184,22 @@ def _tx_metadata(
     if extra:
         data.update(extra)
     return data
+
+
+def _promo_payload(application) -> dict | None:
+    if application is None or application.promo is None:
+        return None
+    return {
+        "id": str(application.promo.id),
+        "code": application.code,
+        "title": application.promo.title,
+        "campaign_type": application.campaign_type,
+        "discount_amount": application.discount_amount,
+        "bonus_amount": application.bonus_amount,
+        "original_amount": application.original_amount,
+        "final_amount": application.final_amount,
+        "message": application.message,
+    }
 
 
 def _ensure_https_url(raw_url: str) -> str:
@@ -268,6 +329,117 @@ class IsPlayerOrCaptainRole(permissions.BasePermission):
         )
 
 
+def _base_promotional_player_queryset():
+    return User.objects.exclude(email__isnull=True).exclude(email__exact="").filter(
+        role__in={User.Role.PLAYER, User.Role.CAPTAIN}
+    )
+
+
+def _build_promotional_recipient_queryset(*, mode: str, selected_user_id=None, filters: dict | None = None):
+    filters = dict(filters or {})
+    queryset = _base_promotional_player_queryset()
+
+    active_only = bool(filters.get("active_only", True))
+    if active_only:
+        queryset = queryset.filter(is_active=True)
+
+    if mode == PromotionalEmailCampaign.RecipientMode.SELECTED_PLAYER:
+        return queryset.filter(id=selected_user_id)
+
+    if mode == PromotionalEmailCampaign.RecipientMode.FILTERED_PLAYERS:
+        role_filter = str(filters.get("role") or "all").strip().lower()
+        if role_filter in {User.Role.PLAYER, User.Role.CAPTAIN}:
+            queryset = queryset.filter(role=role_filter)
+
+        if "email_verified" in filters:
+            queryset = queryset.filter(is_email_verified=bool(filters["email_verified"]))
+
+        if "phone_verified" in filters:
+            from kyc.models import PhoneVerification
+
+            if bool(filters["phone_verified"]):
+                queryset = queryset.filter(phone_verifications__status=PhoneVerification.Status.VERIFIED).distinct()
+            else:
+                queryset = queryset.exclude(phone_verifications__status=PhoneVerification.Status.VERIFIED)
+
+        if "kyc_verified" in filters:
+            from kyc.models import KYCProfile
+
+            if bool(filters["kyc_verified"]):
+                queryset = queryset.filter(kyc_profile__status=KYCProfile.Status.VERIFIED)
+            else:
+                queryset = queryset.exclude(kyc_profile__status=KYCProfile.Status.VERIFIED)
+
+    return queryset
+
+
+ADMIN_NOTIFICATION_KIND_MAP = {
+    AdminNotificationDispatch.NotificationType.TOURNAMENT_UPDATE: Notification.Kind.TOURNAMENT,
+    AdminNotificationDispatch.NotificationType.PAYMENT_UPDATE: Notification.Kind.SUCCESS,
+    AdminNotificationDispatch.NotificationType.WITHDRAWAL_UPDATE: Notification.Kind.WARNING,
+    AdminNotificationDispatch.NotificationType.REFERRAL_REWARD: Notification.Kind.PRIZE,
+    AdminNotificationDispatch.NotificationType.GENERAL_ANNOUNCEMENT: Notification.Kind.INFO,
+    AdminNotificationDispatch.NotificationType.PROMOTIONAL_OFFER: Notification.Kind.SUCCESS,
+    AdminNotificationDispatch.NotificationType.ACCOUNT_ALERT: Notification.Kind.WARNING,
+}
+
+ADMIN_NOTIFICATION_CATEGORY_MAP = {
+    AdminNotificationDispatch.NotificationType.TOURNAMENT_UPDATE: Notification.Category.MATCH_UPDATE,
+    AdminNotificationDispatch.NotificationType.PAYMENT_UPDATE: Notification.Category.PAYMENT_STATUS,
+    AdminNotificationDispatch.NotificationType.WITHDRAWAL_UPDATE: Notification.Category.WITHDRAWAL_STATUS,
+    AdminNotificationDispatch.NotificationType.REFERRAL_REWARD: Notification.Category.REWARD,
+    AdminNotificationDispatch.NotificationType.GENERAL_ANNOUNCEMENT: Notification.Category.GENERAL,
+    AdminNotificationDispatch.NotificationType.PROMOTIONAL_OFFER: Notification.Category.GENERAL,
+    AdminNotificationDispatch.NotificationType.ACCOUNT_ALERT: Notification.Category.ACCOUNT,
+}
+
+
+def _build_admin_notification_recipient_queryset(*, mode: str, selected_user_id=None, tournament_id=None, filters: dict | None = None):
+    filters = dict(filters or {})
+    queryset = _base_promotional_player_queryset()
+
+    active_only = bool(filters.get("active_only", True))
+    if active_only:
+        queryset = queryset.filter(is_active=True)
+
+    if mode == AdminNotificationDispatch.RecipientMode.SELECTED_PLAYER:
+        return queryset.filter(id=selected_user_id)
+
+    if mode == AdminNotificationDispatch.RecipientMode.TOURNAMENT_PARTICIPANTS:
+        registrations = Registration.objects.filter(tournament_id=tournament_id).exclude(
+            approval_status=Registration.ApprovalStatus.REJECTED
+        )
+        team_ids = list(registrations.values_list("team_id", flat=True))
+        if not team_ids:
+            return queryset.none()
+        return queryset.filter(
+            Q(captained_teams__id__in=team_ids) | Q(team_memberships__team_id__in=team_ids)
+        ).distinct()
+
+    if mode == AdminNotificationDispatch.RecipientMode.FILTERED_PLAYERS:
+        role_filter = str(filters.get("role") or "all").strip().lower()
+        if role_filter in {User.Role.PLAYER, User.Role.CAPTAIN}:
+            queryset = queryset.filter(role=role_filter)
+        if "email_verified" in filters:
+            queryset = queryset.filter(is_email_verified=bool(filters["email_verified"]))
+        if "phone_verified" in filters:
+            from kyc.models import PhoneVerification
+
+            if bool(filters["phone_verified"]):
+                queryset = queryset.filter(phone_verifications__status=PhoneVerification.Status.VERIFIED).distinct()
+            else:
+                queryset = queryset.exclude(phone_verifications__status=PhoneVerification.Status.VERIFIED)
+        if "kyc_verified" in filters:
+            from kyc.models import KYCProfile
+
+            if bool(filters["kyc_verified"]):
+                queryset = queryset.filter(kyc_profile__status=KYCProfile.Status.VERIFIED)
+            else:
+                queryset = queryset.exclude(kyc_profile__status=KYCProfile.Status.VERIFIED)
+
+    return queryset
+
+
 def get_user_team_ids(user):
     member_team_ids = TeamMember.objects.filter(user=user).values_list("team_id", flat=True)
     captain_team_ids = Team.objects.filter(captain=user).values_list("id", flat=True)
@@ -395,31 +567,97 @@ def serialize_captaincy_request(request_obj: CaptaincyRequest):
     }
 
 
-def _get_captain_team_for_registration(user: User):
-    return (
+def _required_participants_for_tournament(tournament: Tournament) -> int:
+    return TOURNAMENT_REQUIRED_PARTICIPANTS.get(tournament.team_size, 4)
+
+
+def _active_team_member_count(team: Team) -> int:
+    return TeamMember.objects.filter(team=team).values("user_id").distinct().count()
+
+
+def _get_captain_team_for_registration(user: User, tournament: Tournament | None = None):
+    teams = list(
         Team.objects.filter(captain=user)
         .select_related("captain", "tournament")
         .prefetch_related(*TEAM_PREFETCH_FIELDS)
+        .order_by("-created_at")
+    )
+    if tournament is None:
+        return teams[0] if teams else None
+
+    if tournament.team_size == Tournament.TeamSize.SOLO:
+        return None
+
+    required_participants = _required_participants_for_tournament(tournament)
+    exact_match_teams = [
+        team
+        for team in teams
+        if _active_team_member_count(team) == required_participants
+    ]
+    if not exact_match_teams:
+        return teams[0] if teams else None
+
+    tournament_exact_match = next(
+        (team for team in exact_match_teams if team.tournament_id == tournament.id),
+        None,
+    )
+    if tournament_exact_match is not None:
+        return tournament_exact_match
+    return exact_match_teams[0]
+
+
+def _get_or_create_solo_registration_team(*, user: User, tournament: Tournament) -> Team:
+    existing_registration = (
+        Registration.objects.filter(tournament=tournament, team__captain=user)
+        .select_related("team")
         .first()
     )
+    if existing_registration is not None:
+        return existing_registration.team
+
+    team_name = f"{user.username} Solo {str(tournament.id)[:8]}"
+    team = Team.objects.create(
+        name=team_name,
+        captain=user,
+        tournament=tournament,
+    )
+    TeamMember.objects.get_or_create(
+        team=team,
+        user=user,
+        defaults={
+            "in_game_name": user.display_name or user.username,
+        },
+    )
+    return team
 
 
 def _validate_registration_preconditions(*, user: User, tournament: Tournament, captain_team: Team | None):
     if tournament.status != Tournament.Status.OPEN:
         raise serializers.ValidationError("Tournament registration is closed.")
-    if captain_team is None:
-        raise serializers.ValidationError("Only team captain can register a team. Create a team first.")
 
-    member_count = TeamMember.objects.filter(team=captain_team).count()
-    if member_count < TEAM_MIN_MEMBERS:
-        raise serializers.ValidationError(
-            f"Team must have at least {TEAM_MIN_MEMBERS} players before registration."
-        )
-    if member_count > TEAM_MAX_MEMBERS:
-        raise serializers.ValidationError(f"Team cannot exceed {TEAM_MAX_MEMBERS} players.")
+    required_participants = _required_participants_for_tournament(tournament)
+    if tournament.team_size == Tournament.TeamSize.SOLO:
+        if Registration.objects.filter(tournament=tournament, team__captain=user).exists():
+            raise serializers.ValidationError("You are already registered in this tournament.")
+    else:
+        if captain_team is None:
+            if tournament.team_size == Tournament.TeamSize.DUO:
+                raise serializers.ValidationError(
+                    "A full 2-player team is required to join Duo tournaments."
+                )
+            raise serializers.ValidationError(
+                "A full 4-player team is required to join Squad tournaments."
+            )
 
-    if Registration.objects.filter(tournament=tournament, team=captain_team).exists():
-        raise serializers.ValidationError("Your team is already registered in this tournament.")
+        member_count = _active_team_member_count(captain_team)
+        if member_count != required_participants:
+            raise serializers.ValidationError(
+                f"This {tournament.get_team_size_display()} tournament requires exactly "
+                f"{required_participants} confirmed players in your team."
+            )
+
+        if Registration.objects.filter(tournament=tournament, team=captain_team).exists():
+            raise serializers.ValidationError("Your team is already registered in this tournament.")
 
     if int(tournament.filled_slots or 0) >= int(tournament.total_slots or 0):
         raise serializers.ValidationError("Tournament slots are full.")
@@ -447,6 +685,13 @@ class PlayerDashboardView(APIView):
     def get(self, request):
         payload = get_player_dashboard_snapshot_response(request.user.id)
         return Response(payload)
+
+
+class PlayerReputationView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsPlayerOrCaptainRole]
+
+    def get(self, request):
+        return Response(build_player_reputation_payload(request.user))
 
 
 class PlayerTournamentsView(APIView):
@@ -503,7 +748,7 @@ class PlayerTournamentRegistrationView(APIView):
         tournament = Tournament.objects.filter(id=tournament_id).first()
         if tournament is None:
             return Response({"detail": "Tournament not found."}, status=status.HTTP_404_NOT_FOUND)
-        captain_team = _get_captain_team_for_registration(user)
+        captain_team = _get_captain_team_for_registration(user, tournament)
         try:
             _validate_registration_preconditions(user=user, tournament=tournament, captain_team=captain_team)
         except serializers.ValidationError as exc:
@@ -520,10 +765,25 @@ class PlayerTournamentRegistrationView(APIView):
         payment_reference: str | None = None
         organizer_wallet_before: int | None = None
         organizer_wallet_after: int | None = None
-        pricing = calculate_payment_pricing(int(tournament.entry_fee or 0))
+        promo_application = None
+        promo_code = request.data.get("promo_code")
+        try:
+            promo_application = build_promo_application_for_campaigns(
+                user=user,
+                code=promo_code,
+                campaign_types={PromoCode.CampaignType.ENTRY_FEE, PromoCode.CampaignType.SEASONAL},
+                original_amount=int(tournament.entry_fee or 0),
+                amount_unit="paise",
+            )
+        except serializers.ValidationError as exc:
+            return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
+        discounted_entry_fee = promo_application.final_amount if promo_application.promo else int(tournament.entry_fee or 0)
+        pricing = calculate_payment_pricing(discounted_entry_fee)
 
         if tournament.entry_fee <= 0:
             payment_method = "free"
+        elif discounted_entry_fee <= 0:
+            payment_method = "promo"
         elif payment_method not in {"wallet", "cashfree"}:
             return Response(
                 {"detail": "payment_method must be 'wallet' or 'cashfree' for paid tournaments."},
@@ -540,7 +800,11 @@ class PlayerTournamentRegistrationView(APIView):
                 organizer = User.objects.select_for_update().get(id=tournament.organizer_id)
                 # Lock the tournament row so concurrent registrations serialize here.
                 locked_tournament = Tournament.objects.select_for_update().get(id=tournament.id)
-                current_filled_slots = int(locked_tournament.filled_slots or 0)
+                current_filled_slots = Registration.objects.select_for_update().filter(
+                    tournament=locked_tournament,
+                ).exclude(
+                    approval_status=Registration.ApprovalStatus.REJECTED,
+                ).count()
                 if current_filled_slots >= int(locked_tournament.total_slots or 0):
                     return Response({"detail": "Tournament slots are full."}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -562,10 +826,34 @@ class PlayerTournamentRegistrationView(APIView):
                             "payment_method": "wallet",
                             "wallet_before": wallet_before,
                             "wallet_after": wallet_after,
+                            "original_entry_fee": int(locked_tournament.entry_fee or 0),
+                            **promo_application.metadata(amount_unit="paise"),
                             "base_amount": pricing.base_amount,
                             "fee_percent": str(pricing.fee_percent),
                             "fee_amount": pricing.fee_amount,
                             "total_amount": pricing.total_amount,
+                            "currency": "INR",
+                        },
+                    )
+                    payment_reference = payment_tx.external_reference
+
+                if locked_tournament.entry_fee > 0 and payment_method == "promo":
+                    payment_tx = Transaction.objects.create(
+                        user=payer,
+                        tournament=tournament,
+                        type=Transaction.Type.ENTRY_FEE,
+                        status=Transaction.Status.SUCCESS,
+                        amount=0,
+                        description=f"Entry fee waived by promo for {tournament.title}",
+                        external_reference=f"PROMO-{promo_application.code}",
+                        metadata={
+                            "payment_method": "promo",
+                            "original_entry_fee": int(locked_tournament.entry_fee or 0),
+                            **promo_application.metadata(amount_unit="paise"),
+                            "base_amount": 0,
+                            "fee_percent": str(pricing.fee_percent),
+                            "fee_amount": 0,
+                            "total_amount": 0,
                             "currency": "INR",
                         },
                     )
@@ -596,6 +884,9 @@ class PlayerTournamentRegistrationView(APIView):
                         return Response({"detail": "Payment transaction already failed."}, status=status.HTTP_400_BAD_REQUEST)
 
                     metadata = dict(payment_tx.metadata or {})
+                    if metadata.get("promo_code"):
+                        promo_application = promo_application_from_metadata(metadata)
+                    pricing = calculate_payment_pricing(int(metadata.get("base_amount") or pricing.base_amount))
                     expected_order_id = str(metadata.get("cashfree_order_id") or payment_tx.external_reference or "").strip()
                     payment_id = str(metadata.get("cf_payment_id") or "")
 
@@ -690,6 +981,7 @@ class PlayerTournamentRegistrationView(APIView):
                                 "cashfree_order_id": order_id,
                                 "cf_payment_id": payment_id,
                                 "payment_method": "cashfree",
+                                "original_entry_fee": int(metadata.get("original_entry_fee") or locked_tournament.entry_fee or 0),
                                 "base_amount": int(metadata.get("base_amount") or pricing.base_amount),
                                 "fee_percent": str(metadata.get("fee_percent") or pricing.fee_percent),
                                 "fee_amount": int(metadata.get("fee_amount") or pricing.fee_amount),
@@ -708,6 +1000,7 @@ class PlayerTournamentRegistrationView(APIView):
                                 "cashfree_order_id": order_id,
                                 "cf_payment_id": payment_id,
                                 "payment_method": "cashfree",
+                                "original_entry_fee": int(metadata.get("original_entry_fee") or locked_tournament.entry_fee or 0),
                                 "base_amount": int(metadata.get("base_amount") or pricing.base_amount),
                                 "fee_percent": str(metadata.get("fee_percent") or pricing.fee_percent),
                                 "fee_amount": int(metadata.get("fee_amount") or pricing.fee_amount),
@@ -719,18 +1012,29 @@ class PlayerTournamentRegistrationView(APIView):
 
                     payment_reference = payment_id or order_id
 
+                registration_team = (
+                    _get_or_create_solo_registration_team(user=payer, tournament=locked_tournament)
+                    if locked_tournament.team_size == Tournament.TeamSize.SOLO
+                    else captain_team
+                )
+                if registration_team is None:
+                    return Response(
+                        {"detail": "A valid team is required for this tournament format."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
                 registration = Registration.objects.create(
                     tournament=locked_tournament,
-                    team=captain_team,
+                    team=registration_team,
                     slot_number=current_filled_slots + 1,
                     payment_status=payment_status,
                     approval_status=approval_status,
                 )
-                captain_team.tournament = locked_tournament
-                captain_team.save(update_fields=["tournament"])
+                registration_team.tournament = locked_tournament
+                registration_team.save(update_fields=["tournament"])
 
-                if locked_tournament.entry_fee > 0:
-                    org_before, org_after = _wallet_credit(organizer, amount=locked_tournament.entry_fee)
+                if locked_tournament.entry_fee > 0 and pricing.base_amount > 0:
+                    org_before, org_after = _wallet_credit(organizer, amount=pricing.base_amount)
                     organizer_wallet_before = int(org_before)
                     organizer_wallet_after = int(org_after)
                     Transaction.objects.create(
@@ -738,13 +1042,15 @@ class PlayerTournamentRegistrationView(APIView):
                         tournament=locked_tournament,
                         type=Transaction.Type.TOURNAMENT_COLLECTION,
                         status=Transaction.Status.SUCCESS,
-                        amount=tournament.entry_fee,
+                        amount=pricing.base_amount,
                         description=f"Tournament entry collected: {tournament.title}",
                         external_reference=payment_reference,
                         metadata={
                             "registration_id": str(registration.id),
                             "source_user_id": str(payer.id),
                             "payment_method": payment_method,
+                            "original_entry_fee": int(locked_tournament.entry_fee or 0),
+                            **promo_application.metadata(amount_unit="paise"),
                             "base_amount": pricing.base_amount,
                             "fee_percent": str(pricing.fee_percent),
                             "fee_amount": pricing.fee_amount,
@@ -760,9 +1066,16 @@ class PlayerTournamentRegistrationView(APIView):
                         {"registration_id": str(registration.id)},
                     )
                     payment_tx.save(update_fields=["metadata"])
+                    if promo_application is not None and promo_application.promo is not None:
+                        finalize_promo_redemption(
+                            application=promo_application,
+                            user=payer,
+                            transaction=payment_tx,
+                            metadata={"registration_id": str(registration.id), "tournament_id": str(locked_tournament.id)},
+                        )
 
                 Tournament.objects.filter(id=locked_tournament.id).update(
-                    filled_slots=F("filled_slots") + 1
+                    filled_slots=current_filled_slots + 1
                 )
                 locked_tournament.refresh_from_db(fields=["filled_slots", "updated_at"])
                 tournament = locked_tournament
@@ -773,7 +1086,7 @@ class PlayerTournamentRegistrationView(APIView):
         send_tournament_registration_confirmed_email(
             user=user,
             tournament=tournament,
-            team_name=captain_team.name,
+            team_name=registration.team.name,
             registration_id=str(registration.id),
             bracket_url=bracket_url,
             schedule_label=tournament_schedule_label(tournament),
@@ -786,7 +1099,7 @@ class PlayerTournamentRegistrationView(APIView):
             send_entry_fee_paid_email(
                 user=user,
                 tournament=tournament,
-                amount=tournament.entry_fee,
+                amount=pricing.base_amount,
                 transaction_id=str(payment_tx.id) if payment_tx else "-",
                 payment_reference=payment_reference or "-",
                 fee_amount=pricing.fee_amount,
@@ -832,6 +1145,7 @@ class PlayerTournamentRegistrationView(APIView):
                     "fee_amount": pricing.fee_amount,
                     "total_amount": pricing.total_amount,
                 },
+                "promo": _promo_payload(promo_application),
                 "invoice_number": invoice_number,
             },
             status=status.HTTP_201_CREATED,
@@ -859,7 +1173,7 @@ class PlayerTournamentPaymentOrderView(APIView):
         if payment_gate_error:
             return Response(payment_gate_error, status=status.HTTP_412_PRECONDITION_FAILED)
 
-        captain_team = _get_captain_team_for_registration(user)
+        captain_team = _get_captain_team_for_registration(user, tournament)
         try:
             _validate_registration_preconditions(user=user, tournament=tournament, captain_team=captain_team)
         except serializers.ValidationError as exc:
@@ -871,7 +1185,27 @@ class PlayerTournamentPaymentOrderView(APIView):
                 {"detail": "Cashfree is not configured on server."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        pricing = calculate_payment_pricing(int(tournament.entry_fee or 0))
+        try:
+            promo_application = build_promo_application_for_campaigns(
+                user=user,
+                code=request.data.get("promo_code"),
+                campaign_types={PromoCode.CampaignType.ENTRY_FEE, PromoCode.CampaignType.SEASONAL},
+                original_amount=int(tournament.entry_fee or 0),
+                amount_unit="paise",
+            )
+        except serializers.ValidationError as exc:
+            return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
+        discounted_entry_fee = promo_application.final_amount if promo_application.promo else int(tournament.entry_fee or 0)
+        if discounted_entry_fee <= 0:
+            return Response(
+                {
+                    "detail": "Promo covers the full entry fee. Register with promo payment method.",
+                    "requires_payment": False,
+                    "promo": _promo_payload(promo_application),
+                },
+                status=status.HTTP_200_OK,
+            )
+        pricing = calculate_payment_pricing(discounted_entry_fee)
 
         pending_tx = Transaction.objects.create(
             user=user,
@@ -882,8 +1216,10 @@ class PlayerTournamentPaymentOrderView(APIView):
             description=f"Pending entry payment for {tournament.title}",
             metadata={
                 "payment_method": "cashfree",
-                "team_id": str(captain_team.id),
+                "team_id": str(captain_team.id) if captain_team is not None else None,
                 "purpose": "entry_fee",
+                "original_entry_fee": int(tournament.entry_fee or 0),
+                **promo_application.metadata(amount_unit="paise"),
                 "base_amount": pricing.base_amount,
                 "fee_percent": str(pricing.fee_percent),
                 "fee_amount": pricing.fee_amount,
@@ -970,6 +1306,7 @@ class PlayerTournamentPaymentOrderView(APIView):
                 "fee_percent": float(pricing.fee_percent),
                 "fee_amount": pricing.fee_amount,
                 "total_amount": pricing.total_amount,
+                "promo": _promo_payload(promo_application),
             },
             status=status.HTTP_201_CREATED,
         )
@@ -2154,7 +2491,7 @@ class PlayerWalletView(APIView):
     def get(self, request):
         user = request.user
         transaction_qs = (
-            Transaction.objects.filter(user=user).select_related("tournament").order_by("-created_at")
+            Transaction.objects.filter(user=user).select_related("tournament", "invoice").order_by("-created_at")
         )
         settled_qs = transaction_qs.filter(status=Transaction.Status.SUCCESS)
 
@@ -2193,6 +2530,7 @@ class PlayerWalletView(APIView):
         setting = PlatformSetting.singleton()
         kyc_enabled = bool(setting.kyc_enabled)
         phone_otp_supported = _is_phone_otp_supported()
+        withdrawal_otp_verification_enabled = bool(setting.withdrawal_otp_verification_enabled)
 
         from kyc.models import KYCProfile, PhoneVerification
 
@@ -2240,7 +2578,12 @@ class PlayerWalletView(APIView):
                 "kyc_verified": kyc_verified,
                 "kyc_required": kyc_enabled and not kyc_verified,
                 "phone_otp_supported": phone_otp_supported,
-                "phone_verification_required": (not kyc_enabled) and phone_otp_supported,
+                "phone_verification_required": (
+                    (not kyc_enabled)
+                    and phone_otp_supported
+                    and withdrawal_otp_verification_enabled
+                ),
+                "withdrawal_otp_verification_enabled": withdrawal_otp_verification_enabled,
                 "phone_verified": phone_verified,
                 "phone_verification_session_id": phone_verification_session_id,
                 "admin_upi": setting.withdrawal_admin_upi if not kyc_enabled else None,
@@ -2274,6 +2617,17 @@ class PlayerWalletView(APIView):
                         "description": transaction.description,
                         "external_reference": transaction.external_reference,
                         "metadata": transaction.metadata or {},
+                        "invoice_number": (
+                            transaction.invoice.invoice_number
+                            if hasattr(transaction, "invoice") and transaction.invoice
+                            else None
+                        ),
+                        "invoice_download_url": (
+                            f"/api/dashboards/player/wallet/transactions/{transaction.id}/invoice/"
+                            if transaction.status == Transaction.Status.SUCCESS
+                            and transaction.type in {Transaction.Type.ENTRY_FEE, Transaction.Type.DEPOSIT}
+                            else None
+                        ),
                         "created_at": transaction.created_at,
                         "tournament": (
                             {
@@ -2288,6 +2642,117 @@ class PlayerWalletView(APIView):
                 ],
             }
         )
+
+
+class PlayerWalletStatementDownloadView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        date_from = str(request.query_params.get("date_from") or "").strip()
+        date_to = str(request.query_params.get("date_to") or "").strip()
+        output_format = str(request.query_params.get("format") or "csv").strip().lower()
+
+        queryset = Transaction.objects.filter(user=request.user).select_related("tournament").order_by("-created_at")
+        if date_from:
+            queryset = queryset.filter(created_at__date__gte=date_from)
+        if date_to:
+            queryset = queryset.filter(created_at__date__lte=date_to)
+        transactions = list(queryset[:1000])
+
+        if output_format == "pdf":
+            pdf_bytes = render_wallet_statement_pdf(
+                user=request.user,
+                transactions=transactions,
+                date_from=date_from or None,
+                date_to=date_to or None,
+            )
+            response = HttpResponse(pdf_bytes, content_type="application/pdf")
+            response["Content-Disposition"] = 'attachment; filename="wallet-statement.pdf"'
+            return response
+
+        stream = StringIO()
+        writer = csv.writer(stream)
+        writer.writerow(
+            [
+                "Date",
+                "Transaction ID",
+                "Type",
+                "Status",
+                "Amount INR",
+                "Amount Paise",
+                "Description",
+                "Reference",
+                "Tournament",
+            ]
+        )
+        for tx in transactions:
+            writer.writerow(
+                [
+                    timezone.localtime(tx.created_at).isoformat(),
+                    str(tx.id),
+                    tx.type,
+                    tx.status,
+                    f"{Decimal(int(tx.amount or 0)) / Decimal('100'):.2f}",
+                    tx.amount,
+                    tx.description,
+                    tx.external_reference or "",
+                    tx.tournament.title if tx.tournament else "",
+                ]
+            )
+
+        response = HttpResponse(stream.getvalue(), content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = 'attachment; filename="wallet-statement.csv"'
+        return response
+
+
+class PlayerTransactionInvoiceDownloadView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, transaction_id):
+        invoice = (
+            PaymentInvoice.objects.select_related("transaction", "user", "tournament")
+            .filter(transaction_id=transaction_id, user=request.user)
+            .first()
+        )
+        if invoice is None:
+            tx = (
+                Transaction.objects.filter(
+                    id=transaction_id,
+                    user=request.user,
+                    status=Transaction.Status.SUCCESS,
+                    type__in=[Transaction.Type.ENTRY_FEE, Transaction.Type.DEPOSIT],
+                )
+                .select_related("user", "tournament")
+                .first()
+            )
+            if tx is None:
+                return Response({"detail": "Invoice not found."}, status=status.HTTP_404_NOT_FOUND)
+            invoice = generate_and_send_invoice_for_transaction(str(tx.id))
+            if invoice is None:
+                return Response({"detail": "Invoice is not available for this transaction."}, status=status.HTTP_404_NOT_FOUND)
+
+        pdf_bytes = render_payment_invoice_pdf(invoice)
+        response = HttpResponse(pdf_bytes, content_type="application/pdf")
+        response["Content-Disposition"] = f'attachment; filename="{invoice.invoice_number}.pdf"'
+        return response
+
+
+class PlayerWithdrawalReceiptDownloadView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, withdrawal_id):
+        withdrawal = (
+            WithdrawalRequest.objects.select_related("user", "processed_by")
+            .filter(id=withdrawal_id, user=request.user)
+            .first()
+        )
+        if withdrawal is None:
+            return Response({"detail": "Withdrawal not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        pdf_bytes = render_payout_receipt_pdf(withdrawal)
+        response = HttpResponse(pdf_bytes, content_type="application/pdf")
+        response["Content-Disposition"] = f'attachment; filename="payout-receipt-{str(withdrawal.id)[:8]}.pdf"'
+        return response
 
 
 class WalletTopupCreateOrderView(APIView):
@@ -2311,7 +2776,26 @@ class WalletTopupCreateOrderView(APIView):
 
         # Wallet balances and transaction amounts are stored in paise.
         amount_paise = amount * 100
-        pricing = calculate_payment_pricing(amount)
+        try:
+            promo_application = build_promo_application_for_campaigns(
+                user=request.user,
+                code=request.data.get("promo_code"),
+                campaign_types={
+                    PromoCode.CampaignType.WALLET_TOPUP,
+                    PromoCode.CampaignType.FIRST_TOPUP_BONUS,
+                    PromoCode.CampaignType.SEASONAL,
+                },
+                original_amount=amount,
+                amount_unit="rupees",
+            )
+        except serializers.ValidationError as exc:
+            return Response({"detail": str(exc.detail)}, status=status.HTTP_400_BAD_REQUEST)
+        pricing = calculate_payment_pricing(max(0, amount - promo_application.discount_amount))
+        if pricing.total_amount <= 0:
+            return Response(
+                {"detail": "Wallet top-up promo cannot reduce payable amount to zero."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         service = get_cashfree_service()
         if not service.is_configured:
@@ -2329,7 +2813,10 @@ class WalletTopupCreateOrderView(APIView):
             metadata={
                 "payment_method": "cashfree",
                 "purpose": "wallet_topup",
+                **promo_application.metadata(amount_unit="rupees"),
                 "base_amount": pricing.base_amount,
+                "original_topup_amount": amount,
+                "credited_amount_paise": amount_paise,
                 "base_amount_paise": amount_paise,
                 "fee_percent": str(pricing.fee_percent),
                 "fee_amount": pricing.fee_amount,
@@ -2419,6 +2906,7 @@ class WalletTopupCreateOrderView(APIView):
                 "fee_percent": float(pricing.fee_percent),
                 "fee_amount": pricing.fee_amount,
                 "total_amount": pricing.total_amount,
+                "promo": _promo_payload(promo_application),
             },
             status=status.HTTP_201_CREATED,
         )
@@ -2524,6 +3012,34 @@ class WalletTopupVerifyView(APIView):
                 )
                 tx.save(update_fields=["status", "external_reference", "metadata"])
 
+                promo_application = promo_application_from_metadata(tx.metadata)
+                if promo_application.promo is not None:
+                    finalize_promo_redemption(
+                        application=promo_application,
+                        user=payer,
+                        transaction=tx,
+                        metadata={"purpose": "wallet_topup", "transaction_id": str(tx.id)},
+                    )
+                    if promo_application.bonus_amount > 0:
+                        bonus_paise = promo_application.bonus_amount * 100
+                        bonus_before, bonus_after = _wallet_credit(payer, amount=bonus_paise)
+                        Transaction.objects.create(
+                            user=payer,
+                            type=Transaction.Type.PROMO_BONUS,
+                            status=Transaction.Status.SUCCESS,
+                            amount=bonus_paise,
+                            description=f"Promo bonus for {promo_application.code}",
+                            external_reference=f"PROMO-{promo_application.code}",
+                            metadata={
+                                "source_transaction_id": str(tx.id),
+                                "promo_code": promo_application.code,
+                                "promo_id": str(promo_application.promo.id),
+                                "wallet_before": bonus_before,
+                                "wallet_after": bonus_after,
+                            },
+                        )
+                        after = bonus_after
+
         if tx is not None:
             try:
                 invoice = generate_and_send_invoice_for_transaction(str(tx.id))
@@ -2550,6 +3066,7 @@ class WalletTopupVerifyView(APIView):
                 "wallet_balance": after,
                 "transaction_id": str(tx.id) if tx else tx_id,
                 "invoice_number": invoice_number,
+                "promo": _promo_payload(promo_application_from_metadata(tx.metadata if tx else {})),
             }
         )
 
@@ -2604,6 +3121,7 @@ class PlayerWithdrawalRequestView(APIView):
         setting = PlatformSetting.singleton()
         kyc_enabled = bool(setting.kyc_enabled)
         phone_otp_supported = _is_phone_otp_supported()
+        withdrawal_otp_verification_enabled = bool(setting.withdrawal_otp_verification_enabled)
 
         from kyc.models import KYCProfile, PhoneVerification
         try:
@@ -2630,7 +3148,12 @@ class PlayerWithdrawalRequestView(APIView):
                 "kyc_verified": kyc_verified,
                 "kyc_required": kyc_enabled and not kyc_verified,
                 "phone_otp_supported": phone_otp_supported,
-                "phone_verification_required": (not kyc_enabled) and phone_otp_supported,
+                "phone_verification_required": (
+                    (not kyc_enabled)
+                    and phone_otp_supported
+                    and withdrawal_otp_verification_enabled
+                ),
+                "withdrawal_otp_verification_enabled": withdrawal_otp_verification_enabled,
                 "phone_verified": phone_verified is not None,
                 "phone_verification_session_id": str(phone_verified.id) if phone_verified else None,
                 "admin_upi": setting.withdrawal_admin_upi if not kyc_enabled else None,
@@ -2647,6 +3170,7 @@ class PlayerWithdrawalRequestView(APIView):
         setting = PlatformSetting.singleton()
         kyc_enabled = bool(setting.kyc_enabled)
         phone_otp_supported = _is_phone_otp_supported()
+        withdrawal_otp_verification_enabled = bool(setting.withdrawal_otp_verification_enabled)
 
         if kyc_enabled:
             # Full KYC gate — PAN + Aadhaar must be VERIFIED
@@ -2671,7 +3195,7 @@ class PlayerWithdrawalRequestView(APIView):
         else:
             # KYC-off mode — phone OTP must be verified (session valid from this request)
             pv = None
-            if phone_otp_supported:
+            if phone_otp_supported and withdrawal_otp_verification_enabled:
                 phone_session_id = str(request.data.get("phone_session_id") or "").strip()
                 if not phone_session_id:
                     return Response(
@@ -2735,6 +3259,8 @@ class PlayerWithdrawalRequestView(APIView):
             # Record the verified phone session
             if pv is not None:
                 payout_details["verified_phone"] = f"+91-XXXXXX{pv.phone_number[-4:]}"
+            elif not withdrawal_otp_verification_enabled:
+                payout_details["phone_verification"] = "disabled_by_admin"
             elif not phone_otp_supported:
                 payout_details["phone_verification"] = "skipped_unavailable"
 
@@ -2868,6 +3394,34 @@ class PlayerWithdrawalRequestView(APIView):
             withdrawal.metadata = _tx_metadata(withdrawal.metadata, {"transaction_id": str(tx.id)})
             withdrawal.save(update_fields=["metadata"])
 
+            risk_review = evaluate_withdrawal_risk(
+                user=player,
+                amount=amount,
+                payout_details=payout_details,
+                transaction=tx,
+                withdrawal=withdrawal,
+            )
+            withdrawal.metadata = _tx_metadata(
+                withdrawal.metadata,
+                {
+                    "risk_review_id": str(risk_review.id),
+                    "risk_level": risk_review.risk_level,
+                    "risk_status": risk_review.status,
+                    "risk_score": int(risk_review.score or 0),
+                },
+            )
+            withdrawal.save(update_fields=["metadata"])
+            tx.metadata = _tx_metadata(
+                tx.metadata,
+                {
+                    "risk_review_id": str(risk_review.id),
+                    "risk_level": risk_review.risk_level,
+                    "risk_status": risk_review.status,
+                    "risk_score": int(risk_review.score or 0),
+                },
+            )
+            tx.save(update_fields=["metadata"])
+
             WithdrawalAuditLog.objects.create(
                 withdrawal=withdrawal,
                 actor=player,
@@ -2882,12 +3436,85 @@ class PlayerWithdrawalRequestView(APIView):
             {
                 "detail": "Withdrawal request created and sent for admin approval.",
                 "withdrawal": WithdrawalRequestSerializer(withdrawal).data,
+                "risk_review": _serialize_risk_review(risk_review),
                 "wallet_balance": int(player.wallet_balance or 0),
                 "winning_balance": int(player.winning_balance or 0),
                 "withdrawal_limits": _withdrawal_limits_payload(updated_snapshot),
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+def _serialize_risk_review(review: PaymentRiskReview | None) -> dict | None:
+    if review is None:
+        return None
+    return {
+        "id": str(review.id),
+        "risk_type": review.risk_type,
+        "risk_level": review.risk_level,
+        "status": review.status,
+        "score": int(review.score or 0),
+        "signals": review.signals or {},
+        "review_note": review.review_note,
+        "reviewed_by": str(review.reviewed_by_id) if review.reviewed_by_id else None,
+        "reviewed_at": review.reviewed_at,
+        "created_at": review.created_at,
+    }
+
+
+def _reject_withdrawal_with_refund(
+    *,
+    withdrawal: WithdrawalRequest,
+    player: User,
+    admin_user: User,
+    reason: str,
+) -> tuple[WithdrawalRequest, Transaction | None]:
+    tx = (
+        Transaction.objects.select_for_update()
+        .filter(
+            user=player,
+            type=Transaction.Type.WITHDRAWAL,
+            status=Transaction.Status.PENDING,
+            metadata__contains={"withdrawal_request_id": str(withdrawal.id)},
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    delta = credit_wallet(player, amount=withdrawal.amount, bucket="winning")
+    withdrawal.status = WithdrawalRequest.Status.REJECTED
+    withdrawal.reason = reason
+    withdrawal.processed_by = admin_user
+    withdrawal.processed_at = timezone.now()
+    withdrawal.save(update_fields=["status", "reason", "processed_by", "processed_at"])
+
+    if tx is not None:
+        tx.status = Transaction.Status.FAILED
+        tx.metadata = _tx_metadata(
+            tx.metadata,
+            {
+                "admin_processed_by": str(admin_user.id),
+                "withdrawal_status": WithdrawalRequest.Status.REJECTED,
+                "rejection_reason": reason,
+                "winning_refund_before": delta.bucket_before,
+                "winning_refund_after": delta.bucket_after,
+                "wallet_refund_before": delta.total_before,
+                "wallet_refund_after": delta.total_after,
+            },
+        )
+        tx.save(update_fields=["status", "metadata"])
+
+    Notification.objects.create(
+        user=player,
+        type=Notification.Kind.WARNING,
+        category=Notification.Category.WITHDRAWAL_STATUS,
+        title="Withdrawal Rejected",
+        message=(
+            "Your withdrawal request was rejected."
+            + (f" Reason: {reason}" if reason else "")
+        ),
+        action_url="/dashboard/wallet",
+    )
+    return withdrawal, tx
 
 
 class AdminWithdrawalListView(APIView):
@@ -2902,11 +3529,35 @@ class AdminWithdrawalListView(APIView):
         if status_filter and status_filter != "all":
             queryset = queryset.filter(status=status_filter)
 
+        withdrawal_ids = list(queryset.values_list("id", flat=True)[:400])
+        risk_reviews_by_withdrawal_id = {
+            str(item.withdrawal_id): item
+            for item in PaymentRiskReview.objects.filter(withdrawal_id__in=withdrawal_ids)
+            .select_related("reviewed_by")
+            .only(
+                "id",
+                "withdrawal_id",
+                "risk_type",
+                "risk_level",
+                "status",
+                "score",
+                "signals",
+                "review_note",
+                "reviewed_by_id",
+                "reviewed_at",
+                "created_at",
+            )
+        }
+
         summary = {
             "pending": queryset.filter(status=WithdrawalRequest.Status.PENDING).count(),
             "approved": queryset.filter(status=WithdrawalRequest.Status.APPROVED).count(),
             "rejected": queryset.filter(status=WithdrawalRequest.Status.REJECTED).count(),
             "total": queryset.count(),
+            "risk_pending_review": PaymentRiskReview.objects.filter(
+                withdrawal__status=WithdrawalRequest.Status.PENDING,
+                status=PaymentRiskReview.Status.PENDING_REVIEW,
+            ).count(),
         }
 
         return Response(
@@ -2915,6 +3566,9 @@ class AdminWithdrawalListView(APIView):
                 "results": [
                     {
                         **WithdrawalRequestSerializer(item).data,
+                        "risk_review": _serialize_risk_review(
+                            risk_reviews_by_withdrawal_id.get(str(item.id))
+                        ),
                         "user": {
                             "id": str(item.user_id),
                             "username": item.user.username,
@@ -2958,6 +3612,24 @@ class AdminWithdrawalActionView(APIView):
                 )
 
             player = User.objects.select_for_update().get(id=withdrawal.user_id)
+            risk_review = (
+                PaymentRiskReview.objects.select_for_update()
+                .filter(withdrawal=withdrawal)
+                .first()
+            )
+            if (
+                action == WithdrawalRequest.Status.APPROVED
+                and risk_review is not None
+                and risk_review.status == PaymentRiskReview.Status.PENDING_REVIEW
+            ):
+                return Response(
+                    {
+                        "detail": "Risk review approval is required before payout approval.",
+                        "risk_review": _serialize_risk_review(risk_review),
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
             tx = (
                 Transaction.objects.select_for_update()
                 .filter(
@@ -3075,39 +3747,39 @@ class AdminWithdrawalActionView(APIView):
                 Notification.objects.create(
                     user=player,
                     type=Notification.Kind.SUCCESS,
+                    category=Notification.Category.WITHDRAWAL_STATUS,
                     title="Withdrawal Approved",
                     message=f"Your withdrawal request of ₹{withdrawal.amount / 100:.2f} has been approved.",
+                    action_url="/dashboard/wallet",
                 )
+                if risk_review is not None and risk_review.status in {
+                    PaymentRiskReview.Status.AUTO_CLEARED,
+                    PaymentRiskReview.Status.APPROVED,
+                }:
+                    risk_review.review_note = risk_review.review_note or "Approved and released for payout."
+                    if risk_review.status == PaymentRiskReview.Status.AUTO_CLEARED:
+                        risk_review.reviewed_by = request.user
+                        risk_review.reviewed_at = timezone.now()
+                    risk_review.save(update_fields=["review_note", "reviewed_by", "reviewed_at", "updated_at"])
             else:
+                rejection_reason = reason or "Rejected by admin review."
                 try:
-                    delta = credit_wallet(player, amount=withdrawal.amount, bucket="winning")
+                    _, tx = _reject_withdrawal_with_refund(
+                        withdrawal=withdrawal,
+                        player=player,
+                        admin_user=request.user,
+                        reason=rejection_reason,
+                    )
                 except WalletError as exc:
                     return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-                if tx is not None:
-                    tx.status = Transaction.Status.FAILED
-                    tx.metadata = _tx_metadata(
-                        tx.metadata,
-                        {
-                            "admin_processed_by": str(request.user.id),
-                            "withdrawal_status": WithdrawalRequest.Status.REJECTED,
-                            "rejection_reason": reason or None,
-                            "winning_refund_before": delta.bucket_before,
-                            "winning_refund_after": delta.bucket_after,
-                            "wallet_refund_before": delta.total_before,
-                            "wallet_refund_after": delta.total_after,
-                        },
+                if risk_review is not None:
+                    risk_review.status = PaymentRiskReview.Status.REJECTED
+                    risk_review.review_note = rejection_reason
+                    risk_review.reviewed_by = request.user
+                    risk_review.reviewed_at = timezone.now()
+                    risk_review.save(
+                        update_fields=["status", "review_note", "reviewed_by", "reviewed_at", "updated_at"]
                     )
-                    tx.save(update_fields=["status", "metadata"])
-                Notification.objects.create(
-                    user=player,
-                    type=Notification.Kind.WARNING,
-                    title="Withdrawal Rejected",
-                    message=(
-                        "Your withdrawal request was rejected."
-                        + (f" Reason: {reason}" if reason else "")
-                    ),
-                )
 
             WithdrawalAuditLog.objects.create(
                 withdrawal=withdrawal,
@@ -3123,6 +3795,113 @@ class AdminWithdrawalActionView(APIView):
                 "withdrawal": WithdrawalRequestSerializer(withdrawal).data,
             }
         )
+
+
+class AdminPaymentRiskQueueView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        status_filter = str(request.query_params.get("status") or PaymentRiskReview.Status.PENDING_REVIEW).strip().lower()
+        risk_type_filter = str(request.query_params.get("risk_type") or "").strip().lower()
+        queryset = PaymentRiskReview.objects.select_related(
+            "user",
+            "reviewed_by",
+            "transaction",
+            "withdrawal",
+        ).order_by("-created_at")
+        if status_filter and status_filter != "all":
+            queryset = queryset.filter(status=status_filter)
+        if risk_type_filter and risk_type_filter != "all":
+            queryset = queryset.filter(risk_type=risk_type_filter)
+
+        summary = {
+            "pending_review": PaymentRiskReview.objects.filter(status=PaymentRiskReview.Status.PENDING_REVIEW).count(),
+            "approved": PaymentRiskReview.objects.filter(status=PaymentRiskReview.Status.APPROVED).count(),
+            "rejected": PaymentRiskReview.objects.filter(status=PaymentRiskReview.Status.REJECTED).count(),
+            "auto_cleared": PaymentRiskReview.objects.filter(status=PaymentRiskReview.Status.AUTO_CLEARED).count(),
+            "total": PaymentRiskReview.objects.count(),
+        }
+        return Response(
+            {
+                "summary": summary,
+                "results": [
+                    {
+                        **_serialize_risk_review(item),
+                        "user": {
+                            "id": str(item.user_id),
+                            "username": item.user.username,
+                            "email": item.user.email,
+                        },
+                        "transaction_id": str(item.transaction_id) if item.transaction_id else None,
+                        "withdrawal_id": str(item.withdrawal_id) if item.withdrawal_id else None,
+                        "reviewed_by_username": item.reviewed_by.username if item.reviewed_by else None,
+                    }
+                    for item in queryset[:300]
+                ],
+            }
+        )
+
+
+class AdminPaymentRiskDecisionView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def post(self, request, risk_review_id):
+        decision = str(request.data.get("decision") or "").strip().lower()
+        note = str(request.data.get("note") or "").strip()
+        if decision not in {"approved", "rejected"}:
+            return Response({"detail": "decision must be 'approved' or 'rejected'."}, status=status.HTTP_400_BAD_REQUEST)
+
+        with db_transaction.atomic():
+            review = (
+                PaymentRiskReview.objects.select_for_update()
+                .select_related("user", "withdrawal")
+                .filter(id=risk_review_id)
+                .first()
+            )
+            if review is None:
+                return Response({"detail": "Risk review not found."}, status=status.HTTP_404_NOT_FOUND)
+
+            if review.status == PaymentRiskReview.Status.AUTO_CLEARED:
+                return Response(
+                    {"detail": "This risk item was auto-cleared and does not need manual decision."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            review.status = (
+                PaymentRiskReview.Status.APPROVED
+                if decision == "approved"
+                else PaymentRiskReview.Status.REJECTED
+            )
+            review.review_note = note or review.review_note
+            review.reviewed_by = request.user
+            review.reviewed_at = timezone.now()
+            review.save(update_fields=["status", "review_note", "reviewed_by", "reviewed_at", "updated_at"])
+
+            if (
+                decision == "rejected"
+                and review.risk_type == PaymentRiskReview.RiskType.WITHDRAWAL
+                and review.withdrawal is not None
+                and review.withdrawal.status == WithdrawalRequest.Status.PENDING
+            ):
+                player = User.objects.select_for_update().get(id=review.withdrawal.user_id)
+                try:
+                    _reject_withdrawal_with_refund(
+                        withdrawal=review.withdrawal,
+                        player=player,
+                        admin_user=request.user,
+                        reason=note or "Rejected by risk review.",
+                    )
+                except WalletError as exc:
+                    return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+                WithdrawalAuditLog.objects.create(
+                    withdrawal=review.withdrawal,
+                    actor=request.user,
+                    from_status=WithdrawalRequest.Status.PENDING,
+                    to_status=WithdrawalRequest.Status.REJECTED,
+                    note=note or "Rejected by risk review.",
+                )
+
+        return Response({"detail": f"Risk review {review.status}.", "risk_review": _serialize_risk_review(review)})
 
 
 class OrganizerPayoutInitiateView(APIView):
@@ -3213,6 +3992,22 @@ class OrganizerPayoutInitiateView(APIView):
                     "organizer_ledger_transaction_id": str(organizer_ledger.id),
                 },
             )
+            risk_review = evaluate_prize_payout_risk(
+                organizer=organizer,
+                winner=team.captain,
+                amount=amount,
+                transaction=transaction,
+            )
+            transaction.metadata = _tx_metadata(
+                transaction.metadata,
+                {
+                    "risk_review_id": str(risk_review.id),
+                    "risk_level": risk_review.risk_level,
+                    "risk_status": risk_review.status,
+                    "risk_score": int(risk_review.score or 0),
+                },
+            )
+            transaction.save(update_fields=["metadata"])
 
         send_payout_initiated_email(
             user=team.captain,
@@ -3228,6 +4023,7 @@ class OrganizerPayoutInitiateView(APIView):
                 "transaction_id": str(transaction.id),
                 "organizer_ledger_transaction_id": str(organizer_ledger.id),
                 "status": transaction.status,
+                "risk_review": _serialize_risk_review(risk_review),
             },
             status=status.HTTP_201_CREATED,
         )
@@ -3277,6 +4073,23 @@ class OrganizerPayoutStatusUpdateView(APIView):
                 .select_related("user", "tournament__organizer")
                 .get(id=transaction.id)
             )
+            risk_review = (
+                PaymentRiskReview.objects.select_for_update()
+                .filter(transaction=payout_tx, risk_type=PaymentRiskReview.RiskType.PRIZE_PAYOUT)
+                .first()
+            )
+            if (
+                next_status == Transaction.Status.SUCCESS
+                and risk_review is not None
+                and risk_review.status == PaymentRiskReview.Status.PENDING_REVIEW
+            ):
+                return Response(
+                    {
+                        "detail": "Payout is blocked until risk review is approved.",
+                        "risk_review": _serialize_risk_review(risk_review),
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
             winner = User.objects.select_for_update().get(id=payout_tx.user_id)
             organizer = User.objects.select_for_update().get(id=tournament.organizer_id)
 
@@ -3296,6 +4109,15 @@ class OrganizerPayoutStatusUpdateView(APIView):
                     },
                 )
                 payout_tx.save(update_fields=["status", "external_reference", "description", "metadata"])
+                if risk_review is not None and risk_review.status in {
+                    PaymentRiskReview.Status.AUTO_CLEARED,
+                    PaymentRiskReview.Status.APPROVED,
+                }:
+                    risk_review.review_note = risk_review.review_note or "Payout settled successfully."
+                    if risk_review.status == PaymentRiskReview.Status.AUTO_CLEARED:
+                        risk_review.reviewed_by = request.user
+                        risk_review.reviewed_at = timezone.now()
+                    risk_review.save(update_fields=["review_note", "reviewed_by", "reviewed_at", "updated_at"])
             else:
                 before, after = _wallet_credit(organizer, amount=payout_tx.amount)
                 Transaction.objects.create(
@@ -3318,6 +4140,14 @@ class OrganizerPayoutStatusUpdateView(APIView):
                     {"failure_reason": reason or "Bank/UPI failure"},
                 )
                 payout_tx.save(update_fields=["status", "external_reference", "description", "metadata"])
+                if risk_review is not None:
+                    risk_review.status = PaymentRiskReview.Status.REJECTED
+                    risk_review.review_note = reason or "Payout failed after initiation."
+                    risk_review.reviewed_by = request.user
+                    risk_review.reviewed_at = timezone.now()
+                    risk_review.save(
+                        update_fields=["status", "review_note", "reviewed_by", "reviewed_at", "updated_at"]
+                    )
 
         if next_status == Transaction.Status.SUCCESS:
             send_payout_success_email(
@@ -3752,20 +4582,66 @@ class AdminOrganizerListView(APIView):
 
 
 class AdminUserSerializer(serializers.ModelSerializer):
+    full_name = serializers.SerializerMethodField()
+    phone_verified = serializers.SerializerMethodField()
+    kyc_status = serializers.SerializerMethodField()
+    kyc_verified = serializers.SerializerMethodField()
     pending_captaincy_request = serializers.SerializerMethodField()
 
     class Meta:
         model = User
         fields = [
             "id",
+            "full_name",
+            "display_name",
             "username",
             "email",
+            "phone_number",
             "role",
+            "winning_balance",
             "wallet_balance",
+            "is_email_verified",
+            "phone_verified",
+            "kyc_status",
+            "kyc_verified",
             "is_active",
             "pending_captaincy_request",
             "created_at",
         ]
+
+    def get_full_name(self, obj: User) -> str:
+        return obj.full_name or obj.display_name or obj.username
+
+    def get_phone_verified(self, obj: User) -> bool:
+        annotated = getattr(obj, "has_verified_phone", None)
+        if annotated is not None:
+            return bool(annotated)
+        from kyc.models import PhoneVerification
+
+        return PhoneVerification.objects.filter(
+            user=obj,
+            status=PhoneVerification.Status.VERIFIED,
+        ).exists()
+
+    def get_kyc_status(self, obj: User) -> str:
+        annotated = getattr(obj, "annotated_kyc_status", None)
+        if annotated:
+            return str(annotated)
+        from kyc.models import KYCProfile
+
+        kyc = KYCProfile.objects.filter(user=obj).only("status").first()
+        return kyc.status if kyc else KYCProfile.Status.NOT_STARTED
+
+    def get_kyc_verified(self, obj: User) -> bool:
+        annotated = getattr(obj, "has_verified_kyc", None)
+        if annotated is not None:
+            return bool(annotated)
+        from kyc.models import KYCProfile
+
+        return KYCProfile.objects.filter(
+            user=obj,
+            status=KYCProfile.Status.VERIFIED,
+        ).exists()
 
     def get_pending_captaincy_request(self, obj: User) -> bool:
         annotated_value = getattr(obj, "has_pending_captaincy_request", None)
@@ -3777,6 +4653,84 @@ class AdminUserSerializer(serializers.ModelSerializer):
         ).exists()
 
 
+class AdminUserCreateSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, min_length=8)
+    role = serializers.ChoiceField(
+        choices=[User.Role.PLAYER, User.Role.CAPTAIN, User.Role.ORGANIZER, User.Role.ADMIN],
+        default=User.Role.PLAYER,
+    )
+
+    class Meta:
+        model = User
+        fields = [
+            "username",
+            "email",
+            "password",
+            "role",
+            "full_name",
+            "display_name",
+            "phone_number",
+            "dob",
+            "gender",
+            "is_active",
+            "is_email_verified",
+        ]
+
+    def create(self, validated_data):
+        password = validated_data.pop("password")
+        is_email_verified = bool(validated_data.get("is_email_verified"))
+        user = User.objects.create_user(password=password, **validated_data)
+        if is_email_verified and user.email_verified_at is None:
+            user.email_verified_at = timezone.now()
+            user.save(update_fields=["email_verified_at", "updated_at"])
+        return user
+
+
+class AdminUserUpdateSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, min_length=8, required=False, allow_blank=True)
+    role = serializers.ChoiceField(
+        choices=[User.Role.PLAYER, User.Role.CAPTAIN, User.Role.ORGANIZER, User.Role.ADMIN],
+        required=False,
+    )
+
+    class Meta:
+        model = User
+        fields = [
+            "username",
+            "email",
+            "password",
+            "role",
+            "full_name",
+            "display_name",
+            "phone_number",
+            "dob",
+            "gender",
+            "is_active",
+            "is_email_verified",
+        ]
+
+    def update(self, instance, validated_data):
+        password = validated_data.pop("password", None)
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+
+        if "is_email_verified" in validated_data:
+            if instance.is_email_verified and instance.email_verified_at is None:
+                instance.email_verified_at = timezone.now()
+            if not instance.is_email_verified:
+                instance.email_verified_at = None
+
+        if password:
+            instance.set_password(password)
+
+        instance.save()
+        return instance
+
+
+class AdminUserDeactivateSerializer(serializers.Serializer):
+    is_active = serializers.BooleanField(required=True)
+
+
 class AdminFinanceTransactionSerializer(serializers.ModelSerializer):
     user_id = serializers.UUIDField(source="user.id", read_only=True)
     user_username = serializers.CharField(source="user.username", read_only=True)
@@ -3784,6 +4738,8 @@ class AdminFinanceTransactionSerializer(serializers.ModelSerializer):
     tournament_id = serializers.UUIDField(source="tournament.id", read_only=True, allow_null=True)
     tournament_title = serializers.CharField(source="tournament.title", read_only=True, allow_null=True)
     metadata = serializers.JSONField(read_only=True)
+    invoice_number = serializers.SerializerMethodField()
+    promo_code = serializers.SerializerMethodField()
 
     class Meta:
         model = Transaction
@@ -3796,11 +4752,96 @@ class AdminFinanceTransactionSerializer(serializers.ModelSerializer):
             "external_reference",
             "created_at",
             "metadata",
+            "invoice_number",
+            "promo_code",
             "user_id",
             "user_username",
             "user_email",
             "tournament_id",
             "tournament_title",
+        ]
+
+    def get_invoice_number(self, obj):
+        invoice = getattr(obj, "invoice", None)
+        return invoice.invoice_number if invoice else None
+
+    def get_promo_code(self, obj):
+        metadata = obj.metadata or {}
+        return metadata.get("promo_code")
+
+
+class AdminPromoCodeSerializer(serializers.ModelSerializer):
+    created_by_username = serializers.CharField(source="created_by.username", read_only=True, allow_null=True)
+    redemption_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = PromoCode
+        fields = [
+            "id",
+            "code",
+            "title",
+            "campaign_type",
+            "discount_type",
+            "discount_value",
+            "max_discount_amount",
+            "min_order_amount",
+            "bonus_amount",
+            "total_usage_limit",
+            "per_user_limit",
+            "starts_at",
+            "ends_at",
+            "is_active",
+            "created_by_username",
+            "redemption_count",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "created_by_username", "redemption_count", "created_at", "updated_at"]
+
+    def validate_code(self, value):
+        code = str(value or "").strip().upper()
+        if not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{2,31}", code):
+            raise serializers.ValidationError("Use 3-32 characters: uppercase letters, numbers, underscore, or hyphen.")
+        return code
+
+    def validate(self, attrs):
+        discount_type = attrs.get("discount_type", getattr(self.instance, "discount_type", PromoCode.DiscountType.PERCENTAGE))
+        discount_value = int(attrs.get("discount_value", getattr(self.instance, "discount_value", 0)) or 0)
+        bonus_amount = int(attrs.get("bonus_amount", getattr(self.instance, "bonus_amount", 0)) or 0)
+        starts_at = attrs.get("starts_at", getattr(self.instance, "starts_at", None))
+        ends_at = attrs.get("ends_at", getattr(self.instance, "ends_at", None))
+        per_user_limit = int(attrs.get("per_user_limit", getattr(self.instance, "per_user_limit", 1)) or 0)
+
+        if discount_type == PromoCode.DiscountType.PERCENTAGE and discount_value > 100:
+            raise serializers.ValidationError({"discount_value": "Percentage discounts cannot exceed 100."})
+        if discount_value <= 0 and bonus_amount <= 0:
+            raise serializers.ValidationError("Set either a discount amount/percentage or a wallet bonus.")
+        if starts_at and ends_at and ends_at <= starts_at:
+            raise serializers.ValidationError({"ends_at": "End time must be after start time."})
+        return attrs
+
+
+class AdminPromoRedemptionSerializer(serializers.ModelSerializer):
+    username = serializers.CharField(source="user.username", read_only=True)
+    user_email = serializers.EmailField(source="user.email", read_only=True)
+    transaction_id = serializers.UUIDField(source="transaction.id", read_only=True, allow_null=True)
+    transaction_status = serializers.CharField(source="transaction.status", read_only=True, allow_null=True)
+
+    class Meta:
+        model = PromoRedemption
+        fields = [
+            "id",
+            "code",
+            "campaign_type",
+            "original_amount",
+            "discount_amount",
+            "bonus_amount",
+            "metadata",
+            "redeemed_at",
+            "username",
+            "user_email",
+            "transaction_id",
+            "transaction_status",
         ]
 
 
@@ -3823,10 +4864,13 @@ class PlatformSettingSerializer(serializers.ModelSerializer):
             "maintenance_mode",
             "registrations_enabled",
             "tournaments_visible",
+            "facebook_auth_enabled",
+            "discord_auth_enabled",
             "gst_enabled",
             "gst_percentage",
             "kyc_enabled",
             "withdrawal_admin_upi",
+            "withdrawal_otp_verification_enabled",
             "updated_at",
         ]
 
@@ -3846,24 +4890,597 @@ class PublicSiteSettingSerializer(serializers.ModelSerializer):
             "website_name",
             "website_logo",
             "favicon_icon",
+            "support_email",
             "maintenance_mode",
+            "facebook_auth_enabled",
+            "discord_auth_enabled",
             "gst_enabled",
             "gst_percentage",
             "kyc_enabled",
             "withdrawal_admin_upi",
+            "withdrawal_otp_verification_enabled",
             "updated_at",
         ]
+
+
+class AdminPromotionalEmailRequestSerializer(serializers.Serializer):
+    recipient_mode = serializers.ChoiceField(choices=PromotionalEmailCampaign.RecipientMode.choices)
+    selected_user_id = serializers.UUIDField(required=False, allow_null=True)
+    filters = serializers.DictField(required=False)
+    subject = serializers.CharField(max_length=200)
+    body = serializers.CharField()
+
+    def validate(self, attrs):
+        recipient_mode = attrs["recipient_mode"]
+        selected_user_id = attrs.get("selected_user_id")
+        filters = dict(attrs.get("filters") or {})
+
+        if recipient_mode == PromotionalEmailCampaign.RecipientMode.SELECTED_PLAYER and not selected_user_id:
+            raise serializers.ValidationError({"selected_user_id": "This field is required for selected_player mode."})
+
+        normalized_filters: dict[str, object] = {"active_only": bool(filters.get("active_only", True))}
+        role_value = str(filters.get("role") or "all").strip().lower()
+        if role_value in {"all", User.Role.PLAYER, User.Role.CAPTAIN}:
+            normalized_filters["role"] = role_value
+        if "email_verified" in filters:
+            normalized_filters["email_verified"] = bool(filters.get("email_verified"))
+        if "phone_verified" in filters:
+            normalized_filters["phone_verified"] = bool(filters.get("phone_verified"))
+        if "kyc_verified" in filters:
+            normalized_filters["kyc_verified"] = bool(filters.get("kyc_verified"))
+
+        attrs["subject"] = attrs["subject"].strip()
+        attrs["body"] = attrs["body"].strip()
+        attrs["filters"] = normalized_filters
+
+        if not attrs["subject"]:
+            raise serializers.ValidationError({"subject": "Subject cannot be empty."})
+        if not attrs["body"]:
+            raise serializers.ValidationError({"body": "Message body cannot be empty."})
+
+        return attrs
+
+
+class AdminPromotionalEmailCampaignSerializer(serializers.ModelSerializer):
+    created_by_username = serializers.CharField(source="created_by.username", read_only=True, allow_null=True)
+
+    class Meta:
+        model = PromotionalEmailCampaign
+        fields = [
+            "id",
+            "recipient_mode",
+            "recipient_filters",
+            "subject",
+            "body",
+            "status",
+            "total_recipients",
+            "sent_count",
+            "failed_count",
+            "created_by_username",
+            "sent_at",
+            "created_at",
+            "updated_at",
+        ]
+
+
+class AdminPromotionalEmailDeliverySerializer(serializers.ModelSerializer):
+    recipient_username = serializers.CharField(source="recipient_user.username", read_only=True, allow_null=True)
+
+    class Meta:
+        model = PromotionalEmailDelivery
+        fields = [
+            "id",
+            "recipient_email",
+            "recipient_username",
+            "status",
+            "failure_reason",
+            "attempts",
+            "sent_at",
+            "created_at",
+        ]
+
+
+class AdminPromotionalEmailPreviewView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def post(self, request):
+        serializer = AdminPromotionalEmailRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.validated_data
+
+        recipients_qs = _build_promotional_recipient_queryset(
+            mode=payload["recipient_mode"],
+            selected_user_id=payload.get("selected_user_id"),
+            filters=payload.get("filters"),
+        )
+        recipients = list(recipients_qs.only("id", "username", "email").order_by("-created_at"))
+        if not recipients:
+            return Response({"detail": "No recipients found for the selected target rules."}, status=status.HTTP_400_BAD_REQUEST)
+
+        preview_html = render_promotional_email_html(subject=payload["subject"], body_text=payload["body"])
+        return Response(
+            {
+                "preview": {
+                    "subject": payload["subject"],
+                    "html": preview_html,
+                    "body": payload["body"],
+                },
+                "recipient_summary": {
+                    "recipient_mode": payload["recipient_mode"],
+                    "total": len(recipients),
+                    "sample": [
+                        {
+                            "id": str(user.id),
+                            "username": user.username,
+                            "email": user.email,
+                        }
+                        for user in recipients[:15]
+                    ],
+                },
+            }
+        )
+
+
+class AdminPromotionalEmailListCreateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        limit = max(1, min(100, int(request.query_params.get("limit", 25))))
+        status_filter = str(request.query_params.get("status") or "").strip().lower()
+
+        queryset = PromotionalEmailCampaign.objects.select_related("created_by").order_by("-created_at")
+        if status_filter and status_filter != "all":
+            queryset = queryset.filter(status=status_filter)
+
+        campaigns = list(queryset[:limit])
+        campaign_ids = [campaign.id for campaign in campaigns]
+        recent_deliveries: dict[str, list[dict]] = {str(campaign_id): [] for campaign_id in campaign_ids}
+        if campaign_ids:
+            delivery_qs = (
+                PromotionalEmailDelivery.objects.select_related("recipient_user")
+                .filter(campaign_id__in=campaign_ids)
+                .order_by("-created_at")[: (len(campaign_ids) * 5)]
+            )
+            for delivery in delivery_qs:
+                key = str(delivery.campaign_id)
+                if len(recent_deliveries[key]) >= 5:
+                    continue
+                recent_deliveries[key].append(AdminPromotionalEmailDeliverySerializer(delivery).data)
+
+        return Response(
+            {
+                "results": [
+                    {
+                        **AdminPromotionalEmailCampaignSerializer(campaign).data,
+                        "recent_deliveries": recent_deliveries.get(str(campaign.id), []),
+                    }
+                    for campaign in campaigns
+                ]
+            }
+        )
+
+    def post(self, request):
+        serializer = AdminPromotionalEmailRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.validated_data
+
+        recipients_qs = _build_promotional_recipient_queryset(
+            mode=payload["recipient_mode"],
+            selected_user_id=payload.get("selected_user_id"),
+            filters=payload.get("filters"),
+        )
+        recipients = list(recipients_qs.only("id", "username", "email").order_by("-created_at"))
+        if not recipients:
+            return Response({"detail": "No recipients found for the selected target rules."}, status=status.HTTP_400_BAD_REQUEST)
+
+        campaign = PromotionalEmailCampaign.objects.create(
+            created_by=request.user,
+            recipient_mode=payload["recipient_mode"],
+            recipient_filters=payload.get("filters") or {},
+            subject=payload["subject"],
+            body=payload["body"],
+            total_recipients=len(recipients),
+        )
+
+        sent_count = 0
+        failed_count = 0
+        now = timezone.now()
+        delivery_objects: list[PromotionalEmailDelivery] = []
+
+        for recipient in recipients:
+            failure_reason = None
+            sent_ok = False
+            try:
+                sent_ok = send_promotional_email(
+                    to_email=recipient.email,
+                    subject=campaign.subject,
+                    body_text=campaign.body,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("promotional email send failed campaign=%s user=%s", campaign.id, recipient.id)
+                failure_reason = str(exc)
+
+            if sent_ok:
+                sent_count += 1
+                delivery_status = PromotionalEmailDelivery.Status.SENT
+                sent_at = now
+            else:
+                failed_count += 1
+                delivery_status = PromotionalEmailDelivery.Status.FAILED
+                sent_at = None
+                if not failure_reason:
+                    failure_reason = "Email transport rejected the request."
+
+            delivery_objects.append(
+                PromotionalEmailDelivery(
+                    campaign=campaign,
+                    recipient_user=recipient,
+                    recipient_email=recipient.email,
+                    status=delivery_status,
+                    failure_reason=failure_reason,
+                    attempts=1,
+                    sent_at=sent_at,
+                    metadata={"username": recipient.username},
+                )
+            )
+
+        PromotionalEmailDelivery.objects.bulk_create(delivery_objects, batch_size=500)
+        campaign.sent_count = sent_count
+        campaign.failed_count = failed_count
+        if sent_count == 0:
+            campaign.status = PromotionalEmailCampaign.Status.FAILED
+        elif failed_count > 0:
+            campaign.status = PromotionalEmailCampaign.Status.PARTIAL
+        else:
+            campaign.status = PromotionalEmailCampaign.Status.SENT
+        campaign.sent_at = timezone.now()
+        campaign.save(update_fields=["sent_count", "failed_count", "status", "sent_at", "updated_at"])
+
+        return Response(
+            {
+                "detail": "Promotional email campaign processed.",
+                "campaign": AdminPromotionalEmailCampaignSerializer(campaign).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class AdminPromotionalEmailResendFailedView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def post(self, _request, campaign_id):
+        campaign = PromotionalEmailCampaign.objects.filter(id=campaign_id).first()
+        if campaign is None:
+            return Response({"detail": "Campaign not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        failed_rows = list(
+            PromotionalEmailDelivery.objects.select_related("recipient_user")
+            .filter(campaign=campaign, status=PromotionalEmailDelivery.Status.FAILED)
+            .order_by("created_at")
+        )
+        if not failed_rows:
+            return Response({"detail": "No failed deliveries found for this campaign."})
+
+        resend_sent = 0
+        resend_failed = 0
+        now = timezone.now()
+        for delivery in failed_rows:
+            sent_ok = False
+            failure_reason = None
+            try:
+                sent_ok = send_promotional_email(
+                    to_email=delivery.recipient_email,
+                    subject=campaign.subject,
+                    body_text=campaign.body,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("promotional resend failed campaign=%s delivery=%s", campaign.id, delivery.id)
+                failure_reason = str(exc)
+
+            delivery.attempts = int(delivery.attempts or 0) + 1
+            if sent_ok:
+                resend_sent += 1
+                delivery.status = PromotionalEmailDelivery.Status.SENT
+                delivery.failure_reason = None
+                delivery.sent_at = now
+            else:
+                resend_failed += 1
+                delivery.status = PromotionalEmailDelivery.Status.FAILED
+                if failure_reason:
+                    delivery.failure_reason = failure_reason
+            delivery.save(update_fields=["attempts", "status", "failure_reason", "sent_at", "updated_at"])
+
+        total_sent = PromotionalEmailDelivery.objects.filter(campaign=campaign, status=PromotionalEmailDelivery.Status.SENT).count()
+        total_failed = PromotionalEmailDelivery.objects.filter(campaign=campaign, status=PromotionalEmailDelivery.Status.FAILED).count()
+        campaign.sent_count = total_sent
+        campaign.failed_count = total_failed
+        if total_sent == 0:
+            campaign.status = PromotionalEmailCampaign.Status.FAILED
+        elif total_failed > 0:
+            campaign.status = PromotionalEmailCampaign.Status.PARTIAL
+        else:
+            campaign.status = PromotionalEmailCampaign.Status.SENT
+        campaign.save(update_fields=["sent_count", "failed_count", "status", "updated_at"])
+
+        return Response(
+            {
+                "detail": "Failed promotional emails reprocessed.",
+                "campaign": AdminPromotionalEmailCampaignSerializer(campaign).data,
+                "resend_summary": {
+                    "sent": resend_sent,
+                    "failed": resend_failed,
+                },
+            }
+        )
+
+
+class AdminNotificationDispatchRequestSerializer(serializers.Serializer):
+    recipient_mode = serializers.ChoiceField(choices=AdminNotificationDispatch.RecipientMode.choices)
+    selected_user_id = serializers.UUIDField(required=False, allow_null=True)
+    tournament_id = serializers.UUIDField(required=False, allow_null=True)
+    filters = serializers.DictField(required=False)
+    notification_type = serializers.ChoiceField(choices=AdminNotificationDispatch.NotificationType.choices)
+    title = serializers.CharField(max_length=150)
+    message = serializers.CharField()
+
+    def validate(self, attrs):
+        recipient_mode = attrs["recipient_mode"]
+        selected_user_id = attrs.get("selected_user_id")
+        tournament_id = attrs.get("tournament_id")
+
+        if recipient_mode == AdminNotificationDispatch.RecipientMode.SELECTED_PLAYER and not selected_user_id:
+            raise serializers.ValidationError({"selected_user_id": "This field is required for selected_player mode."})
+
+        if recipient_mode == AdminNotificationDispatch.RecipientMode.TOURNAMENT_PARTICIPANTS and not tournament_id:
+            raise serializers.ValidationError({"tournament_id": "This field is required for tournament_participants mode."})
+
+        filters = dict(attrs.get("filters") or {})
+        normalized_filters: dict[str, object] = {"active_only": bool(filters.get("active_only", True))}
+        role_value = str(filters.get("role") or "all").strip().lower()
+        if role_value in {"all", User.Role.PLAYER, User.Role.CAPTAIN}:
+            normalized_filters["role"] = role_value
+        if "email_verified" in filters:
+            normalized_filters["email_verified"] = bool(filters.get("email_verified"))
+        if "phone_verified" in filters:
+            normalized_filters["phone_verified"] = bool(filters.get("phone_verified"))
+        if "kyc_verified" in filters:
+            normalized_filters["kyc_verified"] = bool(filters.get("kyc_verified"))
+        attrs["filters"] = normalized_filters
+
+        attrs["title"] = attrs["title"].strip()
+        attrs["message"] = attrs["message"].strip()
+        if not attrs["title"]:
+            raise serializers.ValidationError({"title": "Title cannot be empty."})
+        if not attrs["message"]:
+            raise serializers.ValidationError({"message": "Message cannot be empty."})
+        return attrs
+
+
+class AdminNotificationDispatchSerializer(serializers.ModelSerializer):
+    created_by_username = serializers.CharField(source="created_by.username", read_only=True, allow_null=True)
+    target_tournament_id = serializers.UUIDField(source="target_tournament.id", read_only=True, allow_null=True)
+    target_tournament_title = serializers.CharField(source="target_tournament.title", read_only=True, allow_null=True)
+
+    class Meta:
+        model = AdminNotificationDispatch
+        fields = [
+            "id",
+            "recipient_mode",
+            "notification_type",
+            "title",
+            "message",
+            "recipient_filters",
+            "status",
+            "total_recipients",
+            "sent_count",
+            "failed_count",
+            "created_by_username",
+            "target_tournament_id",
+            "target_tournament_title",
+            "sent_at",
+            "created_at",
+        ]
+
+
+class AdminNotificationDeliverySerializer(serializers.ModelSerializer):
+    recipient_username = serializers.CharField(source="recipient_user.username", read_only=True, allow_null=True)
+
+    class Meta:
+        model = AdminNotificationDelivery
+        fields = [
+            "id",
+            "recipient_username",
+            "status",
+            "error_message",
+            "created_at",
+        ]
+
+
+class AdminNotificationDispatchListCreateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        limit = max(1, min(100, int(request.query_params.get("limit", 25))))
+        status_filter = str(request.query_params.get("status") or "").strip().lower()
+        type_filter = str(request.query_params.get("notification_type") or "").strip().lower()
+
+        queryset = AdminNotificationDispatch.objects.select_related("created_by", "target_tournament").order_by("-created_at")
+        if status_filter and status_filter != "all":
+            queryset = queryset.filter(status=status_filter)
+        if type_filter and type_filter != "all":
+            queryset = queryset.filter(notification_type=type_filter)
+
+        dispatches = list(queryset[:limit])
+        dispatch_ids = [item.id for item in dispatches]
+        recent_deliveries: dict[str, list[dict]] = {str(dispatch_id): [] for dispatch_id in dispatch_ids}
+        if dispatch_ids:
+            deliveries = (
+                AdminNotificationDelivery.objects.select_related("recipient_user")
+                .filter(dispatch_id__in=dispatch_ids)
+                .order_by("-created_at")[: (len(dispatch_ids) * 5)]
+            )
+            for delivery in deliveries:
+                key = str(delivery.dispatch_id)
+                if len(recent_deliveries[key]) >= 5:
+                    continue
+                recent_deliveries[key].append(AdminNotificationDeliverySerializer(delivery).data)
+
+        return Response(
+            {
+                "results": [
+                    {
+                        **AdminNotificationDispatchSerializer(item).data,
+                        "recent_deliveries": recent_deliveries.get(str(item.id), []),
+                    }
+                    for item in dispatches
+                ]
+            }
+        )
+
+    def post(self, request):
+        serializer = AdminNotificationDispatchRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.validated_data
+
+        recipients_qs = _build_admin_notification_recipient_queryset(
+            mode=payload["recipient_mode"],
+            selected_user_id=payload.get("selected_user_id"),
+            tournament_id=payload.get("tournament_id"),
+            filters=payload.get("filters"),
+        )
+        raw_recipients = list(recipients_qs.only("id", "username", "email").order_by("-created_at"))
+        # Defensive dedupe for join-heavy recipient queries.
+        recipients: list[User] = []
+        seen_recipient_ids: set[str] = set()
+        for recipient in raw_recipients:
+            key = str(recipient.id)
+            if key in seen_recipient_ids:
+                continue
+            seen_recipient_ids.add(key)
+            recipients.append(recipient)
+        if not recipients:
+            return Response({"detail": "No recipients found for the selected target rules."}, status=status.HTTP_400_BAD_REQUEST)
+
+        dispatch = AdminNotificationDispatch.objects.create(
+            created_by=request.user,
+            recipient_mode=payload["recipient_mode"],
+            target_tournament_id=payload.get("tournament_id"),
+            recipient_filters=payload.get("filters") or {},
+            notification_type=payload["notification_type"],
+            title=payload["title"],
+            message=payload["message"],
+            total_recipients=len(recipients),
+        )
+
+        notification_kind = ADMIN_NOTIFICATION_KIND_MAP.get(
+            payload["notification_type"],
+            Notification.Kind.INFO,
+        )
+        notification_category = ADMIN_NOTIFICATION_CATEGORY_MAP.get(
+            payload["notification_type"],
+            Notification.Category.GENERAL,
+        )
+        notification_action_url = "/dashboard"
+        if notification_category in {Notification.Category.PAYMENT_STATUS, Notification.Category.WITHDRAWAL_STATUS, Notification.Category.REWARD}:
+            notification_action_url = "/dashboard/wallet"
+        elif notification_category in {Notification.Category.MATCH_UPDATE, Notification.Category.TOURNAMENT_START}:
+            notification_action_url = "/dashboard/tournaments"
+        now = timezone.now()
+        failed_count = 0
+        notification_rows = [
+            Notification(
+                user=recipient,
+                type=notification_kind,
+                category=notification_category,
+                title=dispatch.title,
+                message=dispatch.message,
+                action_url=notification_action_url,
+                metadata={"dispatch_id": str(dispatch.id), "notification_type": dispatch.notification_type},
+            )
+            for recipient in recipients
+        ]
+
+        try:
+            created_notifications = Notification.objects.bulk_create(notification_rows, batch_size=500)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("admin notification dispatch failed dispatch=%s", dispatch.id)
+            sent_count = 0
+            failed_count = len(recipients)
+            delivery_rows = [
+                AdminNotificationDelivery(
+                    dispatch=dispatch,
+                    recipient_user=recipient,
+                    status=AdminNotificationDelivery.Status.FAILED,
+                    error_message=str(exc),
+                )
+                for recipient in recipients
+            ]
+        else:
+            sent_count = len(created_notifications)
+            delivery_rows = [
+                AdminNotificationDelivery(
+                    dispatch=dispatch,
+                    recipient_user=recipient,
+                    notification=notification,
+                    status=AdminNotificationDelivery.Status.SENT,
+                )
+                for recipient, notification in zip(recipients, created_notifications)
+            ]
+            queue_web_push_for_notifications(created_notifications)
+
+            for recipient in recipients:
+                try:
+                    invalidate_unread_cache(recipient.id)
+                except Exception as cache_exc:  # noqa: BLE001
+                    logger.warning(
+                        "failed to invalidate unread cache for recipient=%s dispatch=%s error=%s",
+                        recipient.id,
+                        dispatch.id,
+                        cache_exc,
+                    )
+
+        if delivery_rows:
+            AdminNotificationDelivery.objects.bulk_create(delivery_rows, batch_size=500)
+
+        dispatch.sent_count = sent_count
+        dispatch.failed_count = failed_count
+        if sent_count == 0:
+            dispatch.status = AdminNotificationDispatch.Status.FAILED
+        elif failed_count > 0:
+            dispatch.status = AdminNotificationDispatch.Status.PARTIAL
+        else:
+            dispatch.status = AdminNotificationDispatch.Status.SENT
+        dispatch.sent_at = now
+        dispatch.save(update_fields=["sent_count", "failed_count", "status", "sent_at", "updated_at"])
+
+        return Response(
+            {
+                "detail": "Notification dispatch completed.",
+                "dispatch": AdminNotificationDispatchSerializer(dispatch).data,
+            },
+            status=status.HTTP_201_CREATED,
+        )
 
 
 class AdminTournamentListView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsAdminRole]
 
+    def _base_queryset(self):
+        return Tournament.objects.select_related("organizer", "tenant").annotate(
+            occupied_slots_live=Count(
+                "registrations",
+                filter=~Q(registrations__approval_status=Registration.ApprovalStatus.REJECTED),
+                distinct=True,
+            )
+        )
+
     def get(self, request):
-        queryset = Tournament.objects.select_related("organizer", "tenant").order_by("-created_at")
+        queryset = self._base_queryset().order_by("-created_at")
 
         search = (request.query_params.get("search") or "").strip()
         status_filter = (request.query_params.get("status") or "").strip()
         game_filter = (request.query_params.get("game") or "").strip()
+        mode_filter = (request.query_params.get("mode") or "").strip()
 
         if search:
             queryset = queryset.filter(
@@ -3875,32 +5492,198 @@ class AdminTournamentListView(APIView):
             queryset = queryset.filter(status=status_filter)
         if game_filter and game_filter != "all":
             queryset = queryset.filter(game=game_filter)
+        if mode_filter and mode_filter != "all":
+            queryset = queryset.filter(team_size=mode_filter)
 
-        return Response({"results": TournamentSerializer(queryset[:200], many=True).data})
+        summary = {
+            "total": Tournament.objects.count(),
+            "draft": Tournament.objects.filter(status=Tournament.Status.DRAFT).count(),
+            "open": Tournament.objects.filter(status=Tournament.Status.OPEN).count(),
+            "ongoing": Tournament.objects.filter(status=Tournament.Status.ONGOING).count(),
+            "completed": Tournament.objects.filter(status=Tournament.Status.COMPLETED).count(),
+            "cancelled": Tournament.objects.filter(status=Tournament.Status.CANCELLED).count(),
+        }
+        return Response({"summary": summary, "results": TournamentSerializer(queryset[:250], many=True).data})
+
+
+class AdminTournamentDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, _request, tournament_id):
+        tournament = (
+            Tournament.objects.select_related("organizer", "tenant")
+            .filter(id=tournament_id)
+            .first()
+        )
+        if tournament is None:
+            return Response({"detail": "Tournament not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            sync_tournament_match_plan(tournament)
+        except MatchPlanError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        registrations_qs = (
+            Registration.objects.filter(tournament=tournament)
+            .select_related("team__captain")
+            .prefetch_related("team__members__user")
+            .order_by("slot_number", "registered_at")
+        )
+
+        registrations_payload = []
+        for registration in registrations_qs:
+            team_members = list(registration.team.members.all())
+            players_payload = [
+                {
+                    "user_id": str(member.user_id),
+                    "username": member.user.username,
+                    "email": member.user.email,
+                    "in_game_name": member.in_game_name,
+                }
+                for member in team_members
+            ]
+            if not players_payload:
+                players_payload.append(
+                    {
+                        "user_id": str(registration.team.captain_id),
+                        "username": registration.team.captain.username,
+                        "email": registration.team.captain.email,
+                        "in_game_name": registration.team.captain.display_name or registration.team.captain.username,
+                    }
+                )
+            registrations_payload.append(
+                {
+                    "id": str(registration.id),
+                    "slot_number": registration.slot_number,
+                    "payment_status": registration.payment_status,
+                    "approval_status": registration.approval_status,
+                    "registered_at": registration.registered_at,
+                    "team": {
+                        "id": str(registration.team_id),
+                        "name": registration.team.name,
+                        "tag": registration.team.tag,
+                        "logo_url": registration.team.logo_url,
+                        "captain_username": registration.team.captain.username,
+                        "member_count": len(players_payload),
+                    },
+                    "players": players_payload,
+                }
+            )
+
+        standings = (
+            MatchResult.objects.filter(match__tournament=tournament)
+            .values("team_id", "team__name")
+            .annotate(
+                total_points=Sum("total_points"),
+                kills=Sum("kills"),
+                placement_points=Sum("placement_points"),
+                kill_points=Sum("kill_points"),
+            )
+            .order_by("-total_points", "-kills", "team__name")
+        )
+        winners_payload = []
+        prize_distribution = tournament.prize_distribution or {}
+        for index, row in enumerate(standings[:3], start=1):
+            winners_payload.append(
+                {
+                    "position": index,
+                    "team_id": str(row["team_id"]),
+                    "team_name": row["team__name"],
+                    "total_points": int(row["total_points"] or 0),
+                    "kills": int(row["kills"] or 0),
+                    "placement_points": int(row["placement_points"] or 0),
+                    "kill_points": int(row["kill_points"] or 0),
+                    "prize_amount": int(prize_distribution.get(str(index), 0)),
+                }
+            )
+
+        match_plan_rows = build_tournament_match_plan_rows(tournament)
+        return Response(
+            {
+                "tournament": TournamentSerializer(tournament).data,
+                "required_match_count": get_required_match_count_for_game(tournament.game),
+                "map_rotation": get_map_rotation_for_game(tournament.game),
+                "match_schedule": match_plan_rows,
+                "registrations": registrations_payload,
+                "registration_summary": {
+                    "total": len(registrations_payload),
+                    "approved": sum(1 for r in registrations_payload if r["approval_status"] == Registration.ApprovalStatus.APPROVED),
+                    "pending": sum(1 for r in registrations_payload if r["approval_status"] == Registration.ApprovalStatus.PENDING),
+                    "rejected": sum(1 for r in registrations_payload if r["approval_status"] == Registration.ApprovalStatus.REJECTED),
+                },
+                "winners": winners_payload,
+            }
+        )
+
+
+class AdminTournamentRegistrationDecisionView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def post(self, request, tournament_id, registration_id):
+        exists = Registration.objects.filter(id=registration_id, tournament_id=tournament_id).exists()
+        if not exists:
+            return Response({"detail": "Registration not found for this tournament."}, status=status.HTTP_404_NOT_FOUND)
+        return OrganizerRegistrationDecisionView().post(request, registration_id)
 
 
 class AdminUserListView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsAdminRole]
 
-    def get(self, request):
+    def _base_queryset(self):
+        from kyc.models import KYCProfile, PhoneVerification
+
         pending_request_qs = CaptaincyRequest.objects.filter(
             user_id=OuterRef("pk"),
             status=CaptaincyRequest.Status.PENDING,
         )
-        queryset = User.objects.annotate(
-            has_pending_captaincy_request=Exists(pending_request_qs)
-        ).order_by("-created_at")
+        verified_phone_qs = PhoneVerification.objects.filter(
+            user_id=OuterRef("pk"),
+            status=PhoneVerification.Status.VERIFIED,
+        )
+        verified_kyc_qs = KYCProfile.objects.filter(
+            user_id=OuterRef("pk"),
+            status=KYCProfile.Status.VERIFIED,
+        )
+        kyc_status_qs = KYCProfile.objects.filter(user_id=OuterRef("pk")).values("status")[:1]
+
+        return User.objects.annotate(
+            has_pending_captaincy_request=Exists(pending_request_qs),
+            has_verified_phone=Exists(verified_phone_qs),
+            has_verified_kyc=Exists(verified_kyc_qs),
+            annotated_kyc_status=Subquery(kyc_status_qs),
+        )
+
+    def get(self, request):
+        queryset = self._base_queryset().order_by("-created_at")
         search = (request.query_params.get("search") or "").strip()
         role_filter = (request.query_params.get("role") or "").strip()
+        status_filter = (request.query_params.get("status") or "").strip().lower()
+        verification_filter = (request.query_params.get("verification") or "").strip().lower()
 
         if search:
             queryset = queryset.filter(
                 Q(username__icontains=search)
                 | Q(email__icontains=search)
                 | Q(display_name__icontains=search)
+                | Q(full_name__icontains=search)
+                | Q(phone_number__icontains=search)
             )
         if role_filter and role_filter != "all":
             queryset = queryset.filter(role=role_filter)
+        if status_filter == "active":
+            queryset = queryset.filter(is_active=True)
+        elif status_filter in {"inactive", "deactivated"}:
+            queryset = queryset.filter(is_active=False)
+        if verification_filter == "email_verified":
+            queryset = queryset.filter(is_email_verified=True)
+        elif verification_filter == "phone_verified":
+            queryset = queryset.filter(has_verified_phone=True)
+        elif verification_filter == "kyc_verified":
+            queryset = queryset.filter(has_verified_kyc=True)
+        elif verification_filter == "unverified":
+            queryset = queryset.filter(
+                Q(is_email_verified=False) | Q(has_verified_phone=False) | Q(has_verified_kyc=False)
+            )
 
         total_users = User.objects.count()
         summary = {
@@ -3909,8 +5692,177 @@ class AdminUserListView(APIView):
             "captains": User.objects.filter(role=User.Role.CAPTAIN).count(),
             "organizers": User.objects.filter(role=User.Role.ORGANIZER).count(),
             "admins": User.objects.filter(role=User.Role.ADMIN).count(),
+            "active_users": User.objects.filter(is_active=True).count(),
+            "inactive_users": User.objects.filter(is_active=False).count(),
         }
         return Response({"summary": summary, "results": AdminUserSerializer(queryset[:300], many=True).data})
+
+    def post(self, request):
+        serializer = AdminUserCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        user = serializer.save()
+        response_data = AdminUserSerializer(
+            self._base_queryset().get(id=user.id)
+        ).data
+        return Response({"detail": "User created successfully.", "user": response_data}, status=status.HTTP_201_CREATED)
+
+
+class AdminUserDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def _annotated_user_queryset(self):
+        return AdminUserListView()._base_queryset()
+
+    def get(self, _request, user_id):
+        target_user = self._annotated_user_queryset().filter(id=user_id).first()
+        if target_user is None:
+            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        from kyc.models import KYCProfile, PhoneVerification
+
+        kyc = KYCProfile.objects.filter(user=target_user).first()
+        phone_verification = (
+            PhoneVerification.objects.filter(
+                user=target_user,
+                status=PhoneVerification.Status.VERIFIED,
+            )
+            .order_by("-verified_at")
+            .first()
+        )
+
+        teams_qs = (
+            Team.objects.filter(Q(captain=target_user) | Q(members__user=target_user))
+            .select_related("tournament", "captain")
+            .annotate(member_count=Count("members", distinct=True))
+            .distinct()
+            .order_by("-created_at")
+        )
+        teams_payload = [
+            {
+                "id": str(team.id),
+                "name": team.name,
+                "tag": team.tag,
+                "logo_url": team.logo_url,
+                "member_count": int(team.member_count or 0),
+                "is_captain": team.captain_id == target_user.id,
+                "tournament": (
+                    {
+                        "id": str(team.tournament_id),
+                        "title": team.tournament.title,
+                        "status": team.tournament.status,
+                        "game": team.tournament.game,
+                    }
+                    if team.tournament_id and team.tournament
+                    else None
+                ),
+            }
+            for team in teams_qs[:20]
+        ]
+
+        registrations_qs = (
+            Registration.objects.filter(
+                Q(team__captain=target_user) | Q(team__members__user=target_user)
+            )
+            .select_related("tournament", "team")
+            .exclude(approval_status=Registration.ApprovalStatus.REJECTED)
+            .order_by("-registered_at")
+            .distinct()
+        )
+        tournaments_payload = []
+        seen_registration_ids: set[str] = set()
+        for registration in registrations_qs:
+            registration_id = str(registration.id)
+            if registration_id in seen_registration_ids:
+                continue
+            seen_registration_ids.add(registration_id)
+            tournaments_payload.append(
+                {
+                    "registration_id": registration_id,
+                    "registered_at": registration.registered_at,
+                    "payment_status": registration.payment_status,
+                    "approval_status": registration.approval_status,
+                    "slot_number": registration.slot_number,
+                    "team": {
+                        "id": str(registration.team_id),
+                        "name": registration.team.name,
+                        "tag": registration.team.tag,
+                    },
+                    "tournament": {
+                        "id": str(registration.tournament_id),
+                        "title": registration.tournament.title,
+                        "status": registration.tournament.status,
+                        "game": registration.tournament.game,
+                        "team_size": registration.tournament.team_size,
+                        "start_date": registration.tournament.start_date,
+                    },
+                }
+            )
+            if len(tournaments_payload) >= 40:
+                break
+
+        return Response(
+            {
+                "user": AdminUserSerializer(target_user).data,
+                "kyc": {
+                    "status": kyc.status if kyc else "not_started",
+                    "is_verified": bool(kyc and kyc.is_verified),
+                    "reviewed_at": kyc.reviewed_at if kyc else None,
+                    "rejection_reason": kyc.rejection_reason if kyc else None,
+                },
+                "verification": {
+                    "email_verified": target_user.is_email_verified,
+                    "phone_verified": phone_verification is not None,
+                    "phone_number": phone_verification.phone_number if phone_verification else None,
+                    "phone_verified_at": phone_verification.verified_at if phone_verification else None,
+                },
+                "teams": teams_payload,
+                "tournament_history": tournaments_payload,
+            }
+        )
+
+    def patch(self, request, user_id):
+        target_user = User.objects.filter(id=user_id).first()
+        if target_user is None:
+            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = AdminUserUpdateSerializer(target_user, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        refreshed = self._annotated_user_queryset().get(id=target_user.id)
+        return Response({"detail": "User updated successfully.", "user": AdminUserSerializer(refreshed).data})
+
+    def delete(self, request, user_id):
+        target_user = User.objects.filter(id=user_id).first()
+        if target_user is None:
+            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+        if target_user.id == request.user.id:
+            return Response({"detail": "You cannot delete your own admin account."}, status=status.HTTP_400_BAD_REQUEST)
+
+        target_user.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AdminUserDeactivateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def post(self, request, user_id):
+        target_user = User.objects.filter(id=user_id).first()
+        if target_user is None:
+            return Response({"detail": "User not found."}, status=status.HTTP_404_NOT_FOUND)
+        if target_user.id == request.user.id:
+            return Response({"detail": "You cannot deactivate your own admin account."}, status=status.HTTP_400_BAD_REQUEST)
+
+        serializer = AdminUserDeactivateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        target_user.is_active = serializer.validated_data["is_active"]
+        target_user.save(update_fields=["is_active"])
+        updated_user = AdminUserListView()._base_queryset().get(id=target_user.id)
+        return Response(
+            {
+                "detail": "User status updated successfully.",
+                "user": AdminUserSerializer(updated_user).data,
+            }
+        )
 
 
 class AdminCaptainAssignmentSerializer(serializers.Serializer):
@@ -3996,6 +5948,73 @@ class AdminUserCaptainAssignmentView(APIView):
         )
 
 
+class AdminPromoCodeListCreateView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        status_filter = str(request.query_params.get("status") or "all").strip().lower()
+        campaign_type = str(request.query_params.get("campaign_type") or "all").strip().lower()
+        query = str(request.query_params.get("q") or "").strip()
+
+        queryset = PromoCode.objects.annotate(redemption_count=Count("redemptions")).select_related("created_by")
+        if status_filter == "active":
+            queryset = queryset.filter(is_active=True)
+        elif status_filter == "inactive":
+            queryset = queryset.filter(is_active=False)
+        if campaign_type and campaign_type != "all":
+            queryset = queryset.filter(campaign_type=campaign_type)
+        if query:
+            queryset = queryset.filter(Q(code__icontains=query) | Q(title__icontains=query))
+
+        return Response({"results": AdminPromoCodeSerializer(queryset[:200], many=True).data})
+
+    def post(self, request):
+        serializer = AdminPromoCodeSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        promo = serializer.save(created_by=request.user)
+        promo = PromoCode.objects.annotate(redemption_count=Count("redemptions")).select_related("created_by").get(id=promo.id)
+        return Response(AdminPromoCodeSerializer(promo).data, status=status.HTTP_201_CREATED)
+
+
+class AdminPromoCodeDetailView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get_object(self, promo_id):
+        return PromoCode.objects.annotate(redemption_count=Count("redemptions")).select_related("created_by").filter(id=promo_id).first()
+
+    def patch(self, request, promo_id):
+        promo = self.get_object(promo_id)
+        if promo is None:
+            return Response({"detail": "Promo code not found."}, status=status.HTTP_404_NOT_FOUND)
+        serializer = AdminPromoCodeSerializer(promo, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        promo = self.get_object(promo_id)
+        return Response(AdminPromoCodeSerializer(promo).data)
+
+    def delete(self, _request, promo_id):
+        promo = self.get_object(promo_id)
+        if promo is None:
+            return Response(status=status.HTTP_204_NO_CONTENT)
+        if PromoRedemption.objects.filter(promo=promo).exists():
+            promo.is_active = False
+            promo.save(update_fields=["is_active", "updated_at"])
+            return Response({"detail": "Promo has redemptions and was deactivated instead of deleted."})
+        promo.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class AdminPromoRedemptionListView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminRole]
+
+    def get(self, request):
+        promo_id = request.query_params.get("promo_id")
+        queryset = PromoRedemption.objects.select_related("promo", "user", "transaction").order_by("-redeemed_at")
+        if promo_id:
+            queryset = queryset.filter(promo_id=promo_id)
+        return Response({"results": AdminPromoRedemptionSerializer(queryset[:200], many=True).data})
+
+
 class AdminFinanceOverviewView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsAdminRole]
 
@@ -4031,7 +6050,7 @@ class AdminFinanceOverviewView(APIView):
                 }
             )
 
-        transaction_qs = Transaction.objects.select_related("user", "tournament").order_by("-created_at")
+        transaction_qs = Transaction.objects.select_related("user", "tournament", "invoice").order_by("-created_at")
 
         if status_filter and status_filter != "all":
             transaction_qs = transaction_qs.filter(status=status_filter)
@@ -4176,6 +6195,41 @@ class AdminFinanceTransactionReconcileView(APIView):
             locked_tx.status = next_status
             locked_tx.metadata = metadata
             locked_tx.save(update_fields=["status", "metadata"])
+
+            if next_status == Transaction.Status.SUCCESS:
+                promo_application = promo_application_from_metadata(metadata)
+                if promo_application.promo is not None:
+                    finalize_promo_redemption(
+                        application=promo_application,
+                        user=user,
+                        transaction=locked_tx,
+                        metadata={"admin_reconciled": True, "transaction_id": str(locked_tx.id)},
+                    )
+                    if promo_application.bonus_amount > 0:
+                        bonus_paise = promo_application.bonus_amount * 100
+                        bonus_before, bonus_after = _wallet_credit(user, amount=bonus_paise)
+                        Transaction.objects.create(
+                            user=user,
+                            type=Transaction.Type.PROMO_BONUS,
+                            status=Transaction.Status.SUCCESS,
+                            amount=bonus_paise,
+                            description=f"Promo bonus for {promo_application.code}",
+                            external_reference=f"PROMO-{promo_application.code}",
+                            metadata={
+                                "source_transaction_id": str(locked_tx.id),
+                                "promo_code": promo_application.code,
+                                "promo_id": str(promo_application.promo.id),
+                                "wallet_before": bonus_before,
+                                "wallet_after": bonus_after,
+                                "admin_reconciled": True,
+                            },
+                        )
+
+        if next_status == Transaction.Status.SUCCESS:
+            try:
+                generate_and_send_invoice_for_transaction(str(locked_tx.id))
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Failed to generate/send reconciled invoice for %s: %s", locked_tx.id, exc)
 
         return Response(
             {

@@ -5,7 +5,7 @@ import { PageShell } from '../../components/layout/PageShell';
 import { Button } from '../../components/ui/Button';
 import { Input, Select, Textarea } from '../../components/ui/Input';
 import { ImageUploadField } from '../../components/ui/ImageUploadField';
-import { dashboardsApi, tournamentsApi } from '../../lib/api';
+import { dashboardsApi, tournamentsApi, type TournamentTemplate, type TournamentTemplatePreset } from '../../lib/api';
 import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
 
@@ -17,10 +17,16 @@ const STEPS = [
   { id: 5, label: 'Review', icon: <Eye size={16} /> },
 ];
 
+const GAME_MATCH_PLAN: Record<'bgmi' | 'freefire' | 'cod_mobile', string[]> = {
+  bgmi: ['Erangel', 'Miramar', 'Rondo'],
+  freefire: ['Bermuda', 'Purgatory', 'Kalahari', 'Alpine', 'Nexterra', 'Solara'],
+  cod_mobile: ['Isolated', 'Blackout', 'Alcatraz'],
+};
+
 interface FormData {
   tenant_id: string;
   title: string;
-  game: 'bgmi' | 'freefire';
+  game: 'bgmi' | 'freefire' | 'cod_mobile';
   description: string;
   banner_url: string;
   team_size: 'solo' | 'duo' | 'squad';
@@ -57,6 +63,49 @@ const INITIAL: FormData = {
   start_date: '',
 };
 
+function paiseToRupeeString(value: number | null | undefined): string {
+  return String(((value ?? 0) / 100).toFixed(2));
+}
+
+function applyTemplateToForm(
+  previous: FormData,
+  template: Pick<TournamentTemplate, 'game' | 'team_size' | 'total_slots' | 'approval_mode' | 'entry_fee' | 'prize_pool' | 'mvp_prize' | 'rules' | 'description' | 'prize_distribution'>,
+): FormData {
+  const split = template.prize_distribution ?? {};
+  return {
+    ...previous,
+    game: template.game,
+    team_size: template.team_size,
+    total_slots: String(template.total_slots),
+    approval_mode: template.approval_mode,
+    entry_fee: paiseToRupeeString(template.entry_fee),
+    prize_pool: paiseToRupeeString(template.prize_pool),
+    prize_1st: paiseToRupeeString(split['1']),
+    prize_2nd: paiseToRupeeString(split['2']),
+    prize_3rd: paiseToRupeeString(split['3']),
+    mvp_prize: paiseToRupeeString(template.mvp_prize),
+    rules: template.rules ?? previous.rules,
+    description: template.description ?? previous.description,
+  };
+}
+
+function applyPresetToForm(previous: FormData, preset: TournamentTemplatePreset): FormData {
+  const split = preset.prize_distribution;
+  return {
+    ...previous,
+    game: preset.game,
+    team_size: preset.team_size,
+    total_slots: String(preset.total_slots),
+    approval_mode: preset.approval_mode,
+    entry_fee: paiseToRupeeString(preset.entry_fee),
+    prize_pool: paiseToRupeeString(preset.prize_pool),
+    prize_1st: paiseToRupeeString(split['1']),
+    prize_2nd: paiseToRupeeString(split['2']),
+    prize_3rd: paiseToRupeeString(split['3']),
+    mvp_prize: paiseToRupeeString(preset.mvp_prize),
+  };
+}
+
 export function CreateTournamentPage() {
   const { user } = useAuth();
   const { notify } = useNotification();
@@ -64,7 +113,13 @@ export function CreateTournamentPage() {
   const [step, setStep] = useState(1);
   const [form, setForm] = useState<FormData>(INITIAL);
   const [saving, setSaving] = useState(false);
+  const [loadingTemplates, setLoadingTemplates] = useState(false);
   const [tenantOptions, setTenantOptions] = useState<Array<{ value: string; label: string }>>([]);
+  const [templateOptions, setTemplateOptions] = useState<TournamentTemplate[]>([]);
+  const [presetOptions, setPresetOptions] = useState<TournamentTemplatePreset[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState('');
+  const [selectedPresetKey, setSelectedPresetKey] = useState<TournamentTemplatePreset['preset_key'] | ''>('');
+  const selectedGameMaps = GAME_MATCH_PLAN[form.game];
 
   const update = (key: keyof FormData, val: string) => setForm((f) => ({ ...f, [key]: val }));
 
@@ -72,13 +127,17 @@ export function CreateTournamentPage() {
     let active = true;
     const loadTenants = async () => {
       try {
-        const tenants = await dashboardsApi.organizerTenants();
+        const [tenants, presets] = await Promise.all([
+          dashboardsApi.organizerTenants(),
+          tournamentsApi.templatePresets(),
+        ]);
         if (!active) return;
         const options = tenants.map((tenant) => ({
           value: tenant.id,
           label: tenant.name,
         }));
         setTenantOptions(options);
+        setPresetOptions(presets);
         setForm((prev) => ({
           ...prev,
           tenant_id: prev.tenant_id || options[0]?.value || '',
@@ -94,6 +153,67 @@ export function CreateTournamentPage() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!form.tenant_id) {
+      setTemplateOptions([]);
+      setSelectedTemplateId('');
+      return;
+    }
+    let active = true;
+    setLoadingTemplates(true);
+    tournamentsApi
+      .listTemplates({ tenant_id: form.tenant_id })
+      .then((templates) => {
+        if (!active) return;
+        setTemplateOptions(templates);
+      })
+      .catch(() => {
+        if (!active) return;
+        setTemplateOptions([]);
+      })
+      .finally(() => {
+        if (active) setLoadingTemplates(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [form.tenant_id]);
+
+  const handleApplyTemplate = (templateId: string) => {
+    setSelectedTemplateId(templateId);
+    if (!templateId) return;
+    const template = templateOptions.find((item) => item.id === templateId);
+    if (!template) return;
+    setForm((prev) => applyTemplateToForm(prev, template));
+    notify('success', 'Template applied', `${template.name} values loaded.`);
+  };
+
+  const handleCreateFromPreset = async () => {
+    if (!selectedPresetKey) {
+      notify('warning', 'Select preset', 'Choose a preset before applying.');
+      return;
+    }
+    if (!form.tenant_id) {
+      notify('warning', 'Tenant required', 'Select tenant before creating preset template.');
+      return;
+    }
+    try {
+      const created = await tournamentsApi.createTemplateFromPreset({
+        preset_key: selectedPresetKey,
+        tenant_id: form.tenant_id,
+      });
+      const preset = presetOptions.find((item) => item.preset_key === selectedPresetKey);
+      if (preset) {
+        setForm((prev) => applyPresetToForm(prev, preset));
+      }
+      setTemplateOptions((prev) => [created, ...prev]);
+      setSelectedTemplateId(created.id);
+      notify('success', 'Preset template created', created.name);
+    } catch (error) {
+      notify('warning', 'Preset failed', error instanceof Error ? error.message : 'Could not create preset template.');
+    }
+  };
 
   const handlePublish = async (asDraft = false) => {
     if (!user) return;
@@ -124,6 +244,7 @@ export function CreateTournamentPage() {
       registration_deadline: form.registration_deadline || null,
       start_date: form.start_date || null,
       approval_mode: form.approval_mode,
+      template_id: selectedTemplateId || undefined,
     };
 
     try {
@@ -186,6 +307,37 @@ export function CreateTournamentPage() {
                 disabled={tenantOptions.length === 0}
                 hint={tenantOptions.length === 0 ? 'Ask admin to create a tenant for your organizer account.' : undefined}
               />
+              <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-3 items-end">
+                <Select
+                  label="Reusable Template"
+                  value={selectedTemplateId}
+                  onChange={(e) => handleApplyTemplate(e.target.value)}
+                  options={[
+                    { value: '', label: loadingTemplates ? 'Loading templates...' : 'No template (manual setup)' },
+                    ...templateOptions.map((template) => ({
+                      value: template.id,
+                      label: `${template.name} • ${template.game.toUpperCase()}`,
+                    })),
+                  ]}
+                />
+                <div className="flex items-end gap-2">
+                  <Select
+                    label="Quick Preset"
+                    value={selectedPresetKey}
+                    onChange={(e) => setSelectedPresetKey(e.target.value as TournamentTemplatePreset['preset_key'])}
+                    options={[
+                      { value: '', label: 'Select preset' },
+                      ...presetOptions.map((preset) => ({
+                        value: preset.preset_key,
+                        label: preset.name,
+                      })),
+                    ]}
+                  />
+                  <Button variant="secondary" onClick={handleCreateFromPreset} className="h-[42px]">
+                    Use Preset
+                  </Button>
+                </div>
+              </div>
               <Select
                 label="Game"
                 value={form.game}
@@ -193,6 +345,7 @@ export function CreateTournamentPage() {
                 options={[
                   { value: 'bgmi', label: 'BGMI (Battlegrounds Mobile India)' },
                   { value: 'freefire', label: 'Free Fire' },
+                  { value: 'cod_mobile', label: 'COD Mobile' },
                 ]}
               />
               <ImageUploadField
@@ -262,6 +415,25 @@ export function CreateTournamentPage() {
                   { value: 'manual', label: 'Manual — Review and approve each team' },
                 ]}
               />
+
+              <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/5 p-4 space-y-2">
+                <p className="text-cyan-300 text-xs uppercase tracking-[0.16em] font-semibold">Auto Match Plan</p>
+                <p className="text-sm text-white">
+                  {form.game === 'bgmi'
+                    ? 'BGMI tournaments auto-generate 3 matches.'
+                    : form.game === 'freefire'
+                      ? 'Free Fire tournaments auto-generate 6 matches.'
+                      : 'COD Mobile tournaments auto-generate 3 matches.'}
+                </p>
+                <p className="text-xs text-slate-400">Map rotation (round-robin):</p>
+                <div className="flex flex-wrap gap-2">
+                  {selectedGameMaps.map((mapName, index) => (
+                    <span key={mapName} className="inline-flex items-center rounded-md border border-arena-border bg-arena-surface px-2.5 py-1 text-2xs text-slate-200">
+                      Match {index + 1}: {mapName}
+                    </span>
+                  ))}
+                </div>
+              </div>
             </>
           )}
 
@@ -348,7 +520,15 @@ export function CreateTournamentPage() {
                     section: 'Basics',
                     items: [
                       { label: 'Title', value: form.title || 'Not set' },
-                      { label: 'Game', value: form.game === 'bgmi' ? 'BGMI' : 'Free Fire' },
+                      {
+                        label: 'Game',
+                        value:
+                          form.game === 'bgmi'
+                            ? 'BGMI'
+                            : form.game === 'freefire'
+                              ? 'Free Fire'
+                              : 'COD Mobile',
+                      },
                     ],
                   },
                   {

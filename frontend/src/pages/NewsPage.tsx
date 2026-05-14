@@ -1,21 +1,12 @@
-import { useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowRight, CalendarDays, Clock3, ExternalLink, Newspaper, Search } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ArrowRight, CalendarDays, Clock3, ExternalLink, Newspaper } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { PageShell } from '../components/layout/PageShell';
-import { Input } from '../components/ui/Input';
-import { Button } from '../components/ui/Button';
 import { SkeletonNewsCard } from '../components/ui/Skeleton';
 import { newsApi, type NewsPost } from '../lib/api';
 import { queryKeys } from '../lib/queryKeys';
 import { useSiteSettings } from '../context/SiteSettingsContext';
-
-const CATEGORY_FILTERS: Array<{ value: 'all' | NewsPost['category']; label: string }> = [
-  { value: 'all', label: 'All' },
-  { value: 'bgmi', label: 'BGMI' },
-  { value: 'free_fire', label: 'Free Fire' },
-  { value: 'cod_mobile', label: 'COD Mobile' },
-];
+import { SeoMeta } from '../components/seo/SeoMeta';
 
 const CATEGORY_LABELS: Record<NewsPost['category'], string> = {
   bgmi: 'BGMI',
@@ -47,6 +38,7 @@ function ArticleMeta({ post, compact = false }: { post: NewsPost; compact?: bool
         {post.read_time_minutes || 3} min read
       </span>
       {post.source_name ? <span>{post.source_name}</span> : null}
+      <span>{post.content_type_label}</span>
     </div>
   );
 }
@@ -70,7 +62,10 @@ function NewsCard({ post, featured = false }: { post: NewsPost; featured?: boole
       <div className={`${featured ? 'p-6 md:p-8' : 'p-5'} flex min-h-full flex-col`}>
         <div className="flex items-center justify-between gap-3">
           <span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-2xs font-bold uppercase tracking-[0.18em] text-cyan-200">
-            {CATEGORY_LABELS[post.category] ?? 'General'}
+            {post.category_label || CATEGORY_LABELS[post.category] || 'General'}
+          </span>
+          <span className="rounded-full border border-gold-400/25 bg-gold-400/10 px-3 py-1 text-2xs font-bold uppercase tracking-[0.18em] text-gold-200">
+            {post.content_type_label}
           </span>
           {post.source_url ? (
             <a
@@ -110,57 +105,26 @@ function NewsCard({ post, featured = false }: { post: NewsPost; featured?: boole
 export function NewsPage() {
   const { settings } = useSiteSettings();
   const websiteName = settings.website_name || 'ArenaDinner';
-  const [searchParams, setSearchParams] = useSearchParams();
-  const [search, setSearch] = useState(searchParams.get('q') ?? '');
-
-  const activeQuery = useMemo(() => searchParams.get('q') ?? '', [searchParams]);
-  const activeCategory = useMemo(() => searchParams.get('category') ?? 'all', [searchParams]);
 
   const { data: posts = [], isLoading: loading } = useQuery<NewsPost[]>({
-    queryKey: queryKeys.news(activeQuery || undefined, activeCategory !== 'all' ? activeCategory : undefined),
-    queryFn: () =>
-      newsApi.list({
-        q: activeQuery || undefined,
-        category: activeCategory !== 'all' ? activeCategory : undefined,
-        limit: 100,
-      }),
+    queryKey: queryKeys.news(),
+    queryFn: () => newsApi.list({ limit: 100 }),
     staleTime: 60_000,
   });
-
-  const handleSearch = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const next = search.trim();
-    const params: Record<string, string> = {};
-    if (activeCategory !== 'all') params.category = activeCategory;
-    if (next) params.q = next;
-    setSearchParams(params);
-  };
-
-  const handleCategoryChange = (category: string) => {
-    const params: Record<string, string> = {};
-    const nextSearch = search.trim();
-    if (category !== 'all') params.category = category;
-    if (nextSearch) params.q = nextSearch;
-    setSearchParams(params);
-  };
 
   const featuredPost = posts[0] ?? null;
   const secondaryPosts = featuredPost ? posts.slice(1) : posts;
 
-  const categoryCounts = useMemo(() => {
-    return posts.reduce<Record<string, number>>((acc, post) => {
-      acc[post.category] = (acc[post.category] ?? 0) + 1;
-      return acc;
-    }, {});
-  }, [posts]);
-
-  const queryLabel = activeQuery ? ` matching "${activeQuery}"` : '';
-
   return (
     <PageShell variant="public">
+      <SeoMeta
+        title="Esports News"
+        description={`Read ${websiteName} esports news, game guides, tournament recaps, winner interviews, and competitive updates.`}
+        canonicalUrl={`${window.location.origin}/news`}
+      />
       <div className="min-h-screen bg-arena-bg bg-[radial-gradient(circle_at_12%_18%,rgba(245,158,11,0.12),transparent_42%),radial-gradient(circle_at_88%_4%,rgba(14,165,233,0.12),transparent_36%)]">
         <div className="max-w-7xl mx-auto px-6 py-12 md:py-16 space-y-10">
-          <header className="grid gap-8 lg:grid-cols-[1fr_25rem] lg:items-end">
+          <header className="max-w-3xl space-y-4">
             <div className="space-y-4">
               <p className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.2em] text-cyan-300">
                 <Newspaper size={14} />
@@ -170,42 +134,10 @@ export function NewsPage() {
                 Latest News
               </h1>
               <p className="text-slate-400 max-w-3xl md:text-lg">
-                Recent mobile esports updates pulled from the backend news API, with sources, publish dates, categories, and full article pages managed server-side.
+                Latest published mobile esports news, game guides, tournament recaps, winner interviews, and competitive updates.
               </p>
             </div>
-
-            <form onSubmit={handleSearch} className="space-y-3">
-              <Input
-                icon={<Search size={16} />}
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search tournament news..."
-              />
-              <Button type="submit" variant="secondary" className="w-full">Search News</Button>
-            </form>
           </header>
-
-          <div className="flex flex-wrap gap-2">
-            {CATEGORY_FILTERS.map((filter) => {
-              const selected = activeCategory === filter.value;
-              const count = filter.value === 'all' ? posts.length : categoryCounts[filter.value] ?? 0;
-              return (
-                <button
-                  type="button"
-                  key={filter.value}
-                  onClick={() => handleCategoryChange(filter.value)}
-                  className={`rounded-full border px-4 py-2 text-sm font-semibold transition-colors ${
-                    selected
-                      ? 'border-gold-400 bg-gold-400/15 text-gold-200'
-                      : 'border-arena-border bg-arena-surface/70 text-slate-300 hover:border-cyan-400/50 hover:text-white'
-                  }`}
-                >
-                  {filter.label}
-                  <span className="ml-2 text-xs opacity-70">{count}</span>
-                </button>
-              );
-            })}
-          </div>
 
           {loading ? (
             <section className="space-y-6">
@@ -215,7 +147,7 @@ export function NewsPage() {
               </div>
             </section>
           ) : posts.length === 0 ? (
-            <div className="arena-card p-8 text-center text-sm text-slate-400">No news posts found{queryLabel}.</div>
+            <div className="arena-card p-8 text-center text-sm text-slate-400">No published news posts found.</div>
           ) : (
             <section className="space-y-6">
               {featuredPost ? <NewsCard post={featuredPost} featured /> : null}

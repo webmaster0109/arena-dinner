@@ -498,7 +498,8 @@ def refresh_tournament_leaderboard_snapshots_bulk(tournament_ids=None) -> int:
     for row in rows:
         grouped[row["tournament_id"]].append(
             {
-                "team_id": row["team_id"],
+                # JSONField payload must be JSON-serializable for PostgreSQL.
+                "team_id": str(row["team_id"]),
                 "team_name": row["team_name"],
                 "kills": row["kills"] or 0,
                 "placement": None,

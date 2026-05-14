@@ -1,6 +1,7 @@
 from django.urls import path
 
 from .views import (
+    ContactSubmissionCreateView,
     SupportAttachmentUploadView,
     SupportTicketDetailView,
     SupportTicketListCreateView,
@@ -10,6 +11,7 @@ from .views import (
 )
 
 urlpatterns = [
+    path("contact/", ContactSubmissionCreateView.as_view(), name="support-contact-create"),
     path("tickets/", SupportTicketListCreateView.as_view(), name="support-ticket-list-create"),
     path("tickets/<uuid:ticket_id>/", SupportTicketDetailView.as_view(), name="support-ticket-detail"),
     path("tickets/<uuid:ticket_id>/messages/", SupportTicketMessageCreateView.as_view(), name="support-ticket-message-create"),

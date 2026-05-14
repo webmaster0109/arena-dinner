@@ -1,5 +1,11 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
-import { authApi, hasStoredSession, type AuthPayload, type GoogleAuthPayload } from '../lib/api';
+import {
+  authApi,
+  type AuthPayload,
+  type GoogleAuthPayload,
+  type FacebookAuthPayload,
+  type DiscordAuthPayload,
+} from '../lib/api';
 import type { Profile } from '../types/database';
 
 interface SessionUser {
@@ -13,6 +19,8 @@ interface AuthContextValue {
   loading: boolean;
   signIn: (email: string, password: string) => Promise<AuthPayload>;
   signInWithGoogle: (payload: GoogleAuthPayload) => Promise<AuthPayload>;
+  signInWithFacebook: (payload: FacebookAuthPayload) => Promise<AuthPayload>;
+  signInWithDiscord: (payload: DiscordAuthPayload) => Promise<AuthPayload>;
   signOut: () => Promise<void>;
   refreshProfile: () => Promise<void>;
 }
@@ -30,7 +38,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   const refreshProfile = async () => {
-    if (!hasStoredSession()) return;
     const session = await authApi.me();
     applySession(session);
   };
@@ -40,10 +47,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     const bootstrap = async () => {
       try {
-        if (!hasStoredSession()) {
-          return;
-        }
-
         const session = await authApi.me();
         if (active) {
           applySession(session);
@@ -79,6 +82,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return session;
   };
 
+  const signInWithFacebook = async (payload: FacebookAuthPayload) => {
+    const session = await authApi.facebookAuth(payload);
+    applySession(session);
+    return session;
+  };
+
+  const signInWithDiscord = async (payload: DiscordAuthPayload) => {
+    const session = await authApi.discordAuth(payload);
+    applySession(session);
+    return session;
+  };
+
   const signOut = async () => {
     await authApi.logout();
     setUser(null);
@@ -86,7 +101,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, profile, loading, signIn, signInWithGoogle, signOut, refreshProfile }}>
+    <AuthContext.Provider
+      value={{ user, profile, loading, signIn, signInWithGoogle, signInWithFacebook, signInWithDiscord, signOut, refreshProfile }}
+    >
       {children}
     </AuthContext.Provider>
   );

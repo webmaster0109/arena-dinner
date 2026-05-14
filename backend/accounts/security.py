@@ -1,4 +1,5 @@
 import hashlib
+import ipaddress
 import secrets
 from datetime import timedelta
 from urllib import error, parse, request as urllib_request
@@ -28,14 +29,36 @@ def password_reset_expiry_time():
     return timezone.now() + timedelta(minutes=settings.PASSWORD_RESET_TOKEN_EXPIRY_MINUTES)
 
 
+def _is_trusted_proxy(remote_addr: str) -> bool:
+    trusted_proxies = getattr(settings, "TRUSTED_PROXY_IPS", [])
+    if not remote_addr or not trusted_proxies:
+        return False
+
+    try:
+        remote_ip = ipaddress.ip_address(remote_addr)
+    except ValueError:
+        return False
+
+    for trusted_proxy in trusted_proxies:
+        try:
+            trusted_network = ipaddress.ip_network(str(trusted_proxy), strict=False)
+        except ValueError:
+            continue
+        if remote_ip in trusted_network:
+            return True
+    return False
+
+
 def get_client_ip(request) -> str:
-    forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR")
-    if forwarded_for:
-        return forwarded_for.split(",")[0].strip()
-    real_ip = request.META.get("HTTP_X_REAL_IP")
-    if real_ip:
-        return real_ip.strip()
-    return request.META.get("REMOTE_ADDR", "").strip()
+    remote_addr = request.META.get("REMOTE_ADDR", "").strip()
+    if _is_trusted_proxy(remote_addr):
+        forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR")
+        if forwarded_for:
+            return forwarded_for.split(",")[0].strip()
+        real_ip = request.META.get("HTTP_X_REAL_IP")
+        if real_ip:
+            return real_ip.strip()
+    return remote_addr
 
 
 def resolve_ip_location(ip_address: str) -> str:
@@ -64,4 +87,3 @@ def resolve_ip_location(ip_address: str) -> str:
     if not parts:
         return "Unknown location"
     return ", ".join(parts)
-

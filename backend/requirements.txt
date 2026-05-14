@@ -20,3 +20,4 @@ werkzeug
 pyOpenSSL
 msgpack==1.1.0
 google-auth==2.38.0
+pywebpush>=2.0.0,<3.0.0

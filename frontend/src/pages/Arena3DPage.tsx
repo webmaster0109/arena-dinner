@@ -28,8 +28,6 @@ const IMG = {
   hero:    'https://images.unsplash.com/photo-1542751371-adc38448a05e?w=1800&q=80',
   bgmi:    'https://images.unsplash.com/photo-1511512578047-dfb367046420?w=900&q=80',
   ff:      'https://images.unsplash.com/photo-1593305841991-05c297ba4575?w=900&q=80',
-  val:     'https://images.unsplash.com/photo-1627856013091-fed6e4e30025?w=900&q=80',
-  cs2:     'https://images.unsplash.com/photo-1598550476439-6847785fcea6?w=900&q=80',
   codm:    'https://images.unsplash.com/photo-1535223289429-462ea9301402?w=900&q=80',
   stadium: 'https://images.unsplash.com/photo-1560253023-3ec5d502959f?w=1600&q=80',
   payout:  'https://images.unsplash.com/photo-1607083206968-13611e3d76db?w=900&q=80',
@@ -40,17 +38,36 @@ const IMG = {
 
 /* ─── data ──────────────────────────────────────────────────────────────── */
 const GAMES = [
-  { id:'bgmi',  label:'BGMI',      img:IMG.bgmi,  tag:'Most Popular', prize:'₹82L', players:'840K', desc:'Battle Royale · Squad · Solo · India #1'  },
-  { id:'ff',    label:'Free Fire', img:IMG.ff,    tag:'Trending',      prize:'₹38L', players:'620K', desc:'Survival · Fast-paced · Mobile · Daily'   },
-  { id:'val',   label:'Valorant',  img:IMG.val,   tag:'5v5 Tactical',  prize:'₹24L', players:'280K', desc:'Agent-based · FPS · Strategic · Ranked'  },
-  { id:'cs2',   label:'CS2',       img:IMG.cs2,   tag:'Classic FPS',   prize:'₹18L', players:'190K', desc:'Counter-Strike 2 · Competitive · Global' },
-  { id:'codm',  label:'CODM',      img:IMG.codm,  tag:'New',           prize:'₹12L', players:'120K', desc:'Call of Duty Mobile · BR + MP · Rising'  },
+  {
+    id: 'bgmi', label: 'BGMI', fullName: 'Battlegrounds\nMobile India',
+    img: IMG.bgmi, tag: 'Most Popular', rank: '01',
+    prize: '₹82L', players: '840K', active: '1,200+',
+    desc: 'Battle Royale · Squad · Solo · Duo',
+    accent: '#c8f03a', accentText: '#0c0c0c',
+    badge: 'INDIA #1',
+  },
+  {
+    id: 'ff', label: 'Free Fire', fullName: 'Garena\nFree Fire',
+    img: IMG.ff, tag: 'Trending', rank: '02',
+    prize: '₹38L', players: '620K', active: '680+',
+    desc: 'Survival · Fast-paced · Mobile · Daily',
+    accent: '#ff6b35', accentText: '#ffffff',
+    badge: 'DAILY CUPS',
+  },
+  {
+    id: 'codm', label: 'COD Mobile', fullName: 'Call of Duty\nMobile',
+    img: IMG.codm, tag: 'Rising', rank: '03',
+    prize: '₹12L', players: '120K', active: '120+',
+    desc: 'Battle Royale · Multiplayer · Rising',
+    accent: '#22d3ee', accentText: '#0c0c0c',
+    badge: 'BETA',
+  },
 ];
 
 const BUILD_CARDS = [
   { n:'01', title:'Register',     sub:'30-sec signup. UPI KYC optional.',          img:IMG.bgmi  },
-  { n:'02', title:'Join Bracket', sub:'Browse by game, prize, region & format.',   img:IMG.val   },
-  { n:'03', title:'Drop In',      sub:'Lobby code sent. Anti-cheat active.',       img:IMG.cs2   },
+  { n:'02', title:'Join Bracket', sub:'Browse by game, prize, region & format.',   img:IMG.ff    },
+  { n:'03', title:'Drop In',      sub:'Lobby code sent. Anti-cheat active.',       img:IMG.codm  },
   { n:'04', title:'Get Paid',     sub:'UPI settlement avg 8 min from match close.',img:IMG.payout},
 ];
 
@@ -70,7 +87,7 @@ const STATS = [
   { num:'99.8%',  label:'Payout success'     },
 ];
 
-const MARQUEE_WORDS = ['BGMI','FREE FIRE','VALORANT','CS2','CODM','LIVE NOW','UPI IN 8 MIN','INDIA #1','ANTI-CHEAT','WIN BIG'];
+const MARQUEE_WORDS = ['BGMI','FREE FIRE','COD MOBILE','LIVE NOW','UPI IN 8 MIN','INDIA #1','ANTI-CHEAT','WIN BIG','SQUAD UP','DAILY CUPS'];
 
 const TESTIMONIALS = [
   { name:'Arjun "ZED" Sharma',    role:'BGMI Pro · Mumbai',       img:IMG.p1, quote:'Payout hit my UPI 6 minutes after the grand final. No other platform is even close.' },
@@ -250,7 +267,7 @@ function Cursor() {
 }
 
 /* ════════════════════════════════════════════════════════════════════════════
-   GAME CARD
+   GAME CARD — immersive dark hero layout
 ════════════════════════════════════════════════════════════════════════════ */
 function GameCard({ game, index }: { game:typeof GAMES[0]; index:number }) {
   const r   = useRef<HTMLDivElement>(null);
@@ -259,10 +276,10 @@ function GameCard({ game, index }: { game:typeof GAMES[0]; index:number }) {
 
   useEffect(() => {
     const el = r.current; if (!el) return;
-    gsap.set(el, { opacity:0, y:60 });
+    gsap.set(el, { opacity:0, y:80, scale:.96 });
     const t = ScrollTrigger.create({
-      trigger:el, start:'top 92%',
-      onEnter:()=>gsap.to(el,{opacity:1,y:0,duration:.8,delay:index*.1,ease:'power3.out'}),
+      trigger:el, start:'top 90%',
+      onEnter:()=>gsap.to(el,{opacity:1,y:0,scale:1,duration:.9,delay:index*.15,ease:'power3.out'}),
     });
     return ()=>t.kill();
   },[index]);
@@ -271,59 +288,106 @@ function GameCard({ game, index }: { game:typeof GAMES[0]; index:number }) {
     const el = r.current; if (!el) return;
     const rect = el.getBoundingClientRect();
     const x=(e.clientX-rect.left)/rect.width, y=(e.clientY-rect.top)/rect.height;
-    gsap.to(el, { rotateX:(y-.5)*-10, rotateY:(x-.5)*10, scale:1.03, duration:.25, ease:'power2.out', transformPerspective:800 });
-    gsap.to(img.current, { scale:1.12, duration:.5, ease:'power2.out' });
+    gsap.to(el, { rotateX:(y-.5)*-8, rotateY:(x-.5)*8, scale:1.025, duration:.3, ease:'power2.out', transformPerspective:900 });
+    gsap.to(img.current, { scale:1.1, duration:.6, ease:'power2.out' });
+    setHov(true);
   };
   const onLeave = () => {
-    gsap.to(r.current, { rotateX:0,rotateY:0,scale:1, duration:.6, ease:'elastic.out(1,.5)' });
+    gsap.to(r.current, { rotateX:0,rotateY:0,scale:1, duration:.7, ease:'elastic.out(1,.45)' });
     gsap.to(img.current, { scale:1, duration:.5, ease:'power2.out' });
     setHov(false);
   };
 
+  const lines = game.fullName.split('\n');
+
   return (
-    <div ref={r} className="rounded-2xl overflow-hidden cursor-pointer group"
-      style={{ background:T.white, border:`1px solid ${T.border}`, transformStyle:'preserve-3d' }}
-      onMouseMove={onMove} onMouseLeave={onLeave} onMouseEnter={()=>setHov(true)}>
+    <Link to="/tournaments">
+      <div ref={r} className="relative rounded-3xl overflow-hidden cursor-pointer group"
+        style={{
+          background: '#0a0a0a',
+          border: `1px solid rgba(255,255,255,.08)`,
+          transformStyle: 'preserve-3d',
+          boxShadow: hov ? `0 32px 80px rgba(0,0,0,.6), 0 0 0 1px ${game.accent}40` : '0 8px 40px rgba(0,0,0,.4)',
+          transition: 'box-shadow .3s ease',
+        }}
+        onMouseMove={onMove} onMouseLeave={onLeave} onMouseEnter={()=>setHov(true)}>
 
-      {/* image */}
-      <div className="relative overflow-hidden" style={{ height:200 }}>
-        <div ref={img} className="absolute inset-0 will-change-transform">
-          <img src={game.img} alt={game.label} className="w-full h-full object-cover" loading="lazy" />
+        {/* full-bleed hero image */}
+        <div className="relative overflow-hidden" style={{ height: 420 }}>
+          <div ref={img} className="absolute inset-0 will-change-transform">
+            <img src={game.img} alt={game.label} className="w-full h-full object-cover" loading="lazy" />
+          </div>
+          {/* rich gradient overlay */}
           <div className="absolute inset-0" style={{
-            background:'linear-gradient(to bottom,rgba(0,0,0,0) 40%,rgba(0,0,0,.5) 100%)',
+            background: `linear-gradient(180deg,
+              rgba(0,0,0,0.1) 0%,
+              rgba(0,0,0,0.25) 35%,
+              rgba(0,0,0,0.7) 65%,
+              rgba(0,0,0,0.95) 100%)`,
           }} />
-        </div>
-        <div className="absolute top-3 left-3">
-          <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full"
-            style={{ background:T.neon, color:T.ink }}>{game.tag}</span>
-        </div>
-        {hov && (
-          <div className="absolute inset-0 flex items-center justify-center">
-            <span className="text-white text-sm font-black uppercase tracking-widest px-4 py-2 rounded-full"
-              style={{ background:'rgba(0,0,0,.55)', backdropFilter:'blur(8px)' }}>Enter Arena →</span>
-          </div>
-        )}
-      </div>
+          {/* accent glow at bottom */}
+          <div className="absolute inset-x-0 bottom-0 h-32" style={{
+            background: `radial-gradient(ellipse at 50% 100%, ${game.accent}25 0%, transparent 70%)`,
+          }} />
 
-      {/* body */}
-      <div className="p-5">
-        <div className="flex items-start justify-between mb-3">
-          <div>
-            <h3 className="font-black text-lg leading-none" style={{ color:T.ink }}>{game.label}</h3>
-            <p className="text-xs mt-1" style={{ color:T.inkFaint }}>{game.desc}</p>
+          {/* rank badge — top left */}
+          <div className="absolute top-5 left-5 flex items-center gap-2">
+            <span className="text-[10px] font-black uppercase tracking-[0.18em] px-2.5 py-1 rounded-full"
+              style={{ background: `${game.accent}22`, color: game.accent, border: `1px solid ${game.accent}44` }}>
+              RANK {game.rank}
+            </span>
+          </div>
+
+          {/* status badge — top right */}
+          <div className="absolute top-5 right-5">
+            <span className="text-[10px] font-black uppercase tracking-widest px-3 py-1 rounded-full"
+              style={{ background: game.accent, color: game.accentText }}>
+              {game.badge}
+            </span>
+          </div>
+
+          {/* hover CTA overlay */}
+          <div className="absolute inset-0 flex items-center justify-center transition-opacity duration-300"
+            style={{ opacity: hov ? 1 : 0 }}>
+            <div className="flex items-center gap-2 px-6 py-3 rounded-full font-black text-sm uppercase tracking-widest"
+              style={{ background: game.accent, color: game.accentText, boxShadow: `0 8px 32px ${game.accent}60` }}>
+              Enter Arena
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                <path d="M1 7h12M8 2l5 5-5 5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+              </svg>
+            </div>
+          </div>
+
+          {/* game title — bottom of image */}
+          <div className="absolute bottom-0 inset-x-0 p-6">
+            <p className="text-[10px] font-bold uppercase tracking-[0.2em] mb-2" style={{ color: `${game.accent}cc` }}>
+              {game.tag}
+            </p>
+            <h3 className="font-black leading-none text-white" style={{ fontSize: 'clamp(1.6rem, 3vw, 2.2rem)' }}>
+              {lines.map((line, i) => (
+                <span key={i} className="block">{line}</span>
+              ))}
+            </h3>
+            <p className="text-xs mt-2" style={{ color: 'rgba(255,255,255,.5)' }}>{game.desc}</p>
           </div>
         </div>
-        <Divider />
-        <div className="grid grid-cols-2 gap-3 mt-4">
-          {[{k:'Prize Pool',v:game.prize},{k:'Players',v:game.players}].map(s=>(
-            <div key={s.k}>
-              <p className="text-[10px] uppercase tracking-wider mb-1" style={{ color:T.inkFaint }}>{s.k}</p>
-              <p className="font-black text-base" style={{ color:T.ink }}>{s.v}</p>
+
+        {/* stats bar */}
+        <div className="px-6 py-5 grid grid-cols-3 gap-4"
+          style={{ borderTop: `1px solid rgba(255,255,255,.06)` }}>
+          {[
+            { k: 'Prize Pool', v: game.prize },
+            { k: 'Active', v: game.active },
+            { k: 'Players', v: game.players },
+          ].map((s, i) => (
+            <div key={i} className={i > 0 ? 'border-l pl-4' : ''} style={{ borderColor: 'rgba(255,255,255,.06)' }}>
+              <p className="text-[9px] uppercase tracking-[0.15em] mb-1.5" style={{ color: 'rgba(255,255,255,.35)' }}>{s.k}</p>
+              <p className="font-black text-sm" style={{ color: i === 0 ? game.accent : '#fff' }}>{s.v}</p>
             </div>
           ))}
         </div>
       </div>
-    </div>
+    </Link>
   );
 }
 
@@ -658,25 +722,26 @@ export function Arena3DPage() {
       <Marquee />
 
       {/* ── GAMES ──────────────────────────────────────────────────── */}
-      <section id="games" className="py-28 px-6 md:px-12">
+      <section id="games" className="py-28 px-6 md:px-12" style={{ background: T.bgDark }}>
         <div className="max-w-7xl mx-auto">
           <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-16">
             <div>
-              <Label>5 Titles · 1 Platform</Label>
+              <Label dark>3 Titles · 1 Platform</Label>
               <ClipReveal>
-                <h2 className="text-4xl md:text-6xl font-black leading-none" style={{ color:T.ink }}>
-                  Pick Your<br /><span style={{ WebkitTextStroke:`2px ${T.ink}`, color:'transparent' }}>Arena.</span>
+                <h2 className="text-4xl md:text-6xl font-black leading-none" style={{ color: T.white }}>
+                  Pick Your<br />
+                  <span style={{ WebkitTextStroke:`2px ${T.neon}`, color:'transparent' }}>Arena.</span>
                 </h2>
               </ClipReveal>
             </div>
             <FadeUp delay={.2} className="md:max-w-xs">
-              <p className="text-sm leading-relaxed" style={{ color:T.inkMid }}>
-                Hover the cards. Feel the depth. Every title gets its own format, anti-cheat, and prize track.
+              <p className="text-sm leading-relaxed" style={{ color: T.inkFaint }}>
+                BGMI, Free Fire, and COD Mobile — each title has its own brackets, anti-cheat, and prize track.
               </p>
-              <div className="mt-5"><PillBtn to="/tournaments">All Tournaments</PillBtn></div>
+              <div className="mt-5"><PillBtn to="/tournaments" dark>All Tournaments</PillBtn></div>
             </FadeUp>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             {GAMES.map((g,i)=><GameCard key={g.id} game={g} index={i} />)}
           </div>
         </div>

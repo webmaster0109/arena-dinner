@@ -1,17 +1,16 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Lightbulb, Rocket, ShieldCheck, Users } from 'lucide-react';
+import { ArrowRight, Lightbulb, Rocket, ShieldCheck, Users, Zap, Target } from 'lucide-react';
 import { PageShell } from '../components/layout/PageShell';
 import { Skeleton, SkeletonText } from '../components/ui/Skeleton';
 
-const INTRO_PRIMARY =
-  'At UprisingX Esports, we are not just creating a platform — we are building the future of competitive gaming. As a rising startup, our vision is to empower gamers with innovative experiences, stronger communities, and new opportunities to compete and shine. From casual players to aspiring champions, we are here to make esports more engaging, inclusive, and exciting for everyone. Step into the arena, connect with fellow players, and grow with us as we take gaming to the next level.';
+const ABOUT_HERO_BG = 'https://i.ibb.co/Ng9GcL9J/bgmi-4k.webp';
 
-const INTRO_SECONDARY =
-  'UprisingX Esports is a growing esports startup built for players, teams, and gaming communities who want more than just another tournament platform. We are focused on creating a space where competition feels exciting, opportunities feel real, and every player has a chance to grow. Our platform is designed to bring together innovation, accessibility, and community so that gamers at every level can compete with confidence and connect with purpose.';
+const MISSION =
+  'Our mission is to make esports more accessible, engaging, and empowering for players of all skill levels — creating an ecosystem where competition is fair, communities are strong, and every gamer has the opportunity to rise.';
 
-const INTRO_VALUES =
-  'We believe esports is more than entertainment. It is a fast-moving digital ecosystem powered by skill, teamwork, ambition, and passion. That is why we are building UprisingX Esports with a clear vision: to support the next generation of gamers through better experiences, stronger communities, and meaningful competitive opportunities.';
+const VISION =
+  'To become India\'s most trusted esports platform — connecting players, teams, organizers, and fans through innovation and community-driven experiences.';
 
 const STORY_TEXT =
   'UprisingX Esports began with a simple idea: competitive gaming should be more organized, more inclusive, and more rewarding for everyone. Too often, talented players struggle to find the right opportunities, small teams lack visibility, and communities miss out on platforms that truly support their growth. We saw that gap and decided to build something better.';
@@ -19,104 +18,80 @@ const STORY_TEXT =
 const STORY_TEXT_CONTINUED =
   'As a startup, we are driven by energy, ambition, and a deep understanding of what modern gamers want. We are building a platform where rising players can showcase their skills, teams can compete and grow, and organizers can create engaging tournaments with confidence. UprisingX Esports is not just about hosting matches — it is about helping build the future of the esports community.';
 
-const MISSION =
-  'Our mission is to make esports more accessible, engaging, and empowering for players of all skill levels. We want to create an ecosystem where competition is fair, communities are strong, and every gamer has the opportunity to rise.';
-
-const VISION =
-  'Our vision is to become a trusted esports platform that connects players, teams, organizers, and fans through innovation and community-driven experiences. We aim to shape a future where esports is not only bigger, but better — more inclusive, more exciting, and more rewarding for everyone involved.';
+const WHY_UPRISING =
+  'Whether you are entering your first competition, building a serious roster, or looking for a community that matches your passion — UprisingX Esports is designed to support your journey. We are here to help players rise, teams unite, and esports move forward.';
 
 const VALUES = [
   {
     title: 'Innovation',
-    text: 'We are building with a forward-thinking mindset, using modern technology and fresh ideas to improve the esports experience.',
-    icon: <Lightbulb size={18} />,
+    text: 'Forward-thinking technology and fresh ideas that continuously improve the competitive experience.',
+    icon: Lightbulb,
+    accent: 'from-gold-500/20 to-gold-500/5',
+    iconColor: 'text-gold-400',
+    border: 'hover:border-gold-500/40',
+    glow: 'rgba(212,255,58,0.12)',
   },
   {
     title: 'Community',
-    text: 'Esports grows stronger when people grow together. We believe in building a platform that encourages connection, teamwork, and long-term community value.',
-    icon: <Users size={18} />,
+    text: 'Esports grows stronger when people grow together — connection, teamwork, and long-term community value.',
+    icon: Users,
+    accent: 'from-cyan-500/20 to-cyan-500/5',
+    iconColor: 'text-cyan-400',
+    border: 'hover:border-cyan-500/40',
+    glow: 'rgba(34,211,238,0.12)',
   },
   {
     title: 'Opportunity',
-    text: 'Every player deserves a chance to compete, improve, and be seen. We want to open doors for both casual gamers and serious competitors.',
-    icon: <Rocket size={18} />,
+    text: 'Every player deserves a chance to compete, improve, and be seen — casual or competitive.',
+    icon: Rocket,
+    accent: 'from-violet-500/20 to-violet-500/5',
+    iconColor: 'text-violet-400',
+    border: 'hover:border-violet-500/40',
+    glow: 'rgba(139,92,246,0.12)',
   },
   {
-    title: 'Growth',
-    text: 'As a startup, growth is at the core of everything we do — growth for our platform, growth for our partners, and growth for the players who trust us.',
-    icon: <ShieldCheck size={18} />,
+    title: 'Integrity',
+    text: 'Verified lobbies, transparent payouts, and fair play rules that every player can trust.',
+    icon: ShieldCheck,
+    accent: 'from-emerald-500/20 to-emerald-500/5',
+    iconColor: 'text-emerald-400',
+    border: 'hover:border-emerald-500/40',
+    glow: 'rgba(52,211,153,0.12)',
   },
 ];
 
-const WHY_UPRISING =
-  'At UprisingX Esports, we are creating more than a platform. We are building a competitive environment where players can challenge themselves, teams can build their identity, and communities can thrive. Our focus is on delivering experiences that feel modern, exciting, and player-first.';
-
-const WHY_UPRISING_CONTINUED =
-  'Whether you are entering your first competition, building a serious roster, or looking for a community that matches your passion, UprisingX Esports is designed to support your journey. We are here to help players rise, teams unite, and esports move forward.';
+// const STATS = [
+//   { value: '10K+', label: 'Registered Players', icon: Users },
+//   { value: '500+', label: 'Tournaments Hosted', icon: Trophy },
+//   { value: '₹50L+', label: 'Prize Money Paid', icon: IndianRupee },
+//   { value: '15+', label: 'Cities Reached', icon: Globe },
+// ];
 
 function AboutSkeleton() {
   return (
-    <div className="max-w-7xl mx-auto px-6 py-16 space-y-12" aria-hidden="true">
-      {/* Hero + Mission/Vision */}
-      <section className="grid xl:grid-cols-12 gap-6">
-        <div className="xl:col-span-8 arena-card-premium p-8 md:p-10 space-y-5">
-          <Skeleton height={11} width={180} />
-          <div className="space-y-2 mt-3">
-            <Skeleton height={44} width="80%" />
-            <Skeleton height={44} width="60%" />
-          </div>
-          <div className="mt-7 space-y-4">
-            <SkeletonText lines={4} />
-            <SkeletonText lines={4} />
-            <SkeletonText lines={3} />
-          </div>
-        </div>
-        <div className="xl:col-span-4 space-y-6">
-          <div className="arena-card-premium p-6 space-y-3">
-            <Skeleton height={11} width={100} />
-            <SkeletonText lines={4} />
-          </div>
-          <div className="arena-card-premium p-6 space-y-3">
-            <Skeleton height={11} width={90} />
-            <SkeletonText lines={4} />
-          </div>
-        </div>
-      </section>
-
-      {/* Our Story */}
-      <div className="arena-card-premium p-8 md:p-10 space-y-5">
-        <Skeleton height={11} width={90} />
-        <div className="mt-5 grid md:grid-cols-2 gap-8">
-          <SkeletonText lines={5} />
-          <SkeletonText lines={5} />
-        </div>
-      </div>
-
-      {/* Core Values */}
-      <div className="space-y-5">
-        <div className="space-y-2">
-          <Skeleton height={11} width={140} />
-          <Skeleton height={36} width={200} />
-        </div>
-        <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-5">
-          {Array.from({ length: 4 }).map((_, i) => (
-            <div key={i} className="arena-card-premium p-6 space-y-4">
-              <Skeleton height={40} width={40} rounded="lg" />
-              <Skeleton height={24} width="60%" />
-              <SkeletonText lines={3} />
-            </div>
-          ))}
-        </div>
-      </div>
-
-      {/* Why UprisingX */}
-      <div className="arena-card-premium p-8 md:p-10 space-y-4">
+    <div className="about-page max-w-7xl mx-auto px-6 py-16 space-y-16" aria-hidden="true">
+      <div className="space-y-4">
         <Skeleton height={11} width={160} />
-        <SkeletonText lines={4} />
-        <SkeletonText lines={3} />
-        <div className="mt-8 flex gap-3">
-          <Skeleton height={48} width={180} rounded="lg" />
-          <Skeleton height={48} width={140} rounded="lg" />
+        <Skeleton height={56} width="70%" />
+        <Skeleton height={56} width="50%" />
+        <SkeletonText lines={2} />
+      </div>
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <div key={i} className="about-stat-card p-6 space-y-3">
+            <Skeleton height={36} width={90} />
+            <Skeleton height={12} width="70%" />
+          </div>
+        ))}
+      </div>
+      <div className="grid xl:grid-cols-2 gap-6">
+        <div className="about-section-card p-8 space-y-4">
+          <Skeleton height={11} width={100} />
+          <SkeletonText lines={4} />
+        </div>
+        <div className="about-section-card p-8 space-y-4">
+          <Skeleton height={11} width={90} />
+          <SkeletonText lines={4} />
         </div>
       </div>
     </div>
@@ -133,91 +108,150 @@ export function AboutPage() {
 
   return (
     <PageShell variant="public">
-      <div className="min-h-screen bg-arena-bg bg-[radial-gradient(circle_at_10%_8%,rgba(245,158,11,0.14),transparent_34%),radial-gradient(circle_at_90%_0%,rgba(14,165,233,0.12),transparent_30%)]">
+      <div>
         {!ready ? (
           <AboutSkeleton />
         ) : (
-          <div
-            className="max-w-7xl mx-auto px-6 py-16 space-y-12"
-            style={{ animation: 'fadeInUp 0.4s ease both' }}
-          >
-            <section className="grid xl:grid-cols-12 gap-6">
-              <div className="xl:col-span-8 arena-card-premium p-8 md:p-10">
-                <p className="text-2xs uppercase tracking-[0.22em] text-cyan-300 font-semibold">About UprisingX Esports</p>
-                <h1 className="font-display text-2xl md:text-5xl text-white leading-[0.95] mt-3">
-                  Building The Future
-                  <br />
-                  Of Competitive Gaming
+          <div className="about-page" style={{ animation: 'fadeInUp 0.4s ease both' }}>
+
+            {/* ── HERO ─────────────────────────────────────────────────── */}
+            <section className="about-hero">
+              <img src={ABOUT_HERO_BG} alt="" aria-hidden="true" className="about-hero-bg-img" />
+              <div className="about-hero-overlay" aria-hidden="true" />
+              <div className="about-hero-glow" aria-hidden="true" />
+              <div className="about-hero-grid" aria-hidden="true" />
+              <div className="max-w-7xl mx-auto px-6 pt-20 pb-24 relative z-10">
+                <div className="about-hero-eyebrow">
+                  <span className="about-hero-dot" />
+                  Uprising Esports · India
+                </div>
+                <h1 className="about-hero-title">
+                  Building The Future<br />
+                  Of <span className="about-hero-title-accent">Competitive Gaming</span>
                 </h1>
-                <div className="mt-7 space-y-5 text-slate-300 leading-8">
-                  <p>{INTRO_PRIMARY}</p>
-                  <p>{INTRO_SECONDARY}</p>
-                  <p>{INTRO_VALUES}</p>
-                </div>
-              </div>
-
-              <div className="xl:col-span-4 space-y-6">
-                <div className="arena-card-premium p-6">
-                  <p className="text-2xs uppercase tracking-[0.2em] text-cyan-300 font-semibold">Our Mission</p>
-                  <p className="text-slate-300 leading-7 mt-3">{MISSION}</p>
-                </div>
-                <div className="arena-card-premium p-6">
-                  <p className="text-2xs uppercase tracking-[0.2em] text-gold-400 font-semibold">Our Vision</p>
-                  <p className="text-slate-300 leading-7 mt-3">{VISION}</p>
+                <p className="about-hero-sub">
+                  India's premier tournament platform — where skilled players rise, communities thrive,
+                  and every match means something.
+                </p>
+                <div className="about-hero-ctas">
+                  <Link to="/tournaments" className="about-btn-primary">
+                    Explore Tournaments <ArrowRight size={16} />
+                  </Link>
                 </div>
               </div>
             </section>
 
-            <section className="arena-card-premium p-8 md:p-10">
-              <p className="text-2xs uppercase tracking-[0.2em] text-cyan-300 font-semibold">Our Story</p>
-              <div className="mt-5 grid md:grid-cols-2 gap-8 text-slate-300 leading-8">
-                <p>{STORY_TEXT}</p>
-                <p>{STORY_TEXT_CONTINUED}</p>
-              </div>
-            </section>
-
-            <section className="space-y-5">
-              <div className="flex items-end justify-between gap-4 flex-wrap">
-                <div>
-                  <p className="text-2xs uppercase tracking-[0.2em] text-cyan-300 font-semibold">What We Stand For</p>
-                  <h2 className="font-display text-4xl text-white mt-2">Core Principles</h2>
-                </div>
-              </div>
-              <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-5">
-                {VALUES.map((value) => (
-                  <article key={value.title} className="arena-card-premium p-6">
-                    <div className="w-10 h-10 rounded-xl bg-gold-500/12 text-gold-400 flex items-center justify-center mb-4">
-                      {value.icon}
+            {/*
+            ── STATS STRIP ────────────────────────────────────────────
+            <section className="about-stats-strip">
+              <div className="max-w-7xl mx-auto px-6">
+                <div className="about-stats-grid">
+                  {STATS.map(({ value, label, icon: Icon }) => (
+                    <div key={label} className="about-stat-card">
+                      <div className="about-stat-icon">
+                        <Icon size={18} />
+                      </div>
+                      <div className="about-stat-value">{value}</div>
+                      <div className="about-stat-label">{label}</div>
                     </div>
-                    <h3 className="font-display text-2xl text-white">{value.title}</h3>
-                    <p className="text-sm text-slate-400 leading-7 mt-3">{value.text}</p>
-                  </article>
-                ))}
+                  ))}
+                </div>
               </div>
             </section>
+            */}
 
-            <section className="arena-card-premium p-8 md:p-10">
-              <p className="text-2xs uppercase tracking-[0.2em] text-gold-400 font-semibold">Why UprisingX Esports</p>
-              <div className="mt-4 space-y-4 text-slate-300 leading-8">
-                <p>{WHY_UPRISING}</p>
-                <p>{WHY_UPRISING_CONTINUED}</p>
-              </div>
-              <div className="mt-8 flex flex-wrap gap-3">
-                <Link
-                  to="/tournaments"
-                  className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-gold-500 text-arena-bg font-semibold hover:bg-gold-400 transition-colors"
-                >
-                  Explore Tournaments
-                  <ArrowRight size={15} />
-                </Link>
-                <Link
-                  to="/auth/player/register"
-                  className="inline-flex items-center gap-2 px-6 py-3 rounded-xl border border-arena-border text-slate-300 hover:text-white hover:border-gold-500/60 transition-colors"
-                >
-                  Join UprisingX
-                </Link>
-              </div>
-            </section>
+            <div className="max-w-7xl mx-auto px-6 py-16 space-y-16">
+
+              {/* ── MISSION + VISION ───────────────────────────────────── */}
+              <section className="grid xl:grid-cols-2 gap-6">
+                <div className="about-mv-card about-mv-mission">
+                  <div className="about-mv-icon-wrap about-mv-icon-cyan">
+                    <Target size={20} />
+                  </div>
+                  <p className="about-mv-label about-mv-label-cyan">Our Mission</p>
+                  <p className="about-mv-text">{MISSION}</p>
+                </div>
+                <div className="about-mv-card about-mv-vision">
+                  <div className="about-mv-icon-wrap about-mv-icon-gold">
+                    <Zap size={20} />
+                  </div>
+                  <p className="about-mv-label about-mv-label-gold">Our Vision</p>
+                  <p className="about-mv-text">{VISION}</p>
+                </div>
+              </section>
+
+              {/* ── OUR STORY ──────────────────────────────────────────── */}
+              <section className="about-story-section">
+                <div className="about-story-header">
+                  <p className="about-section-eyebrow about-eyebrow-cyan">Our Story</p>
+                  <h2 className="about-section-title">From a Gap to a<br /><span className="about-title-lime">Movement</span></h2>
+                </div>
+                <div className="about-story-body">
+                  <p className="about-story-text">{STORY_TEXT}</p>
+                  <p className="about-story-text">{STORY_TEXT_CONTINUED}</p>
+                </div>
+              </section>
+
+              {/* ── CORE VALUES ────────────────────────────────────────── */}
+              <section>
+                <div className="about-section-header-row">
+                  <div>
+                    <p className="about-section-eyebrow about-eyebrow-cyan">What We Stand For</p>
+                    <h2 className="about-section-title">Core <span className="about-title-lime">Principles</span></h2>
+                  </div>
+                </div>
+                <div className="about-values-grid">
+                  {VALUES.map((value) => {
+                    const Icon = value.icon;
+                    return (
+                      <article key={value.title} className={`about-value-card ${value.border}`}
+                        style={{ '--value-glow': value.glow } as React.CSSProperties}>
+                        <div className={`about-value-icon-wrap bg-gradient-to-br ${value.accent}`}>
+                          <Icon size={20} className={value.iconColor} />
+                        </div>
+                        <h3 className="about-value-title">{value.title}</h3>
+                        <p className="about-value-text">{value.text}</p>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* ── WHY UPRISINGX ──────────────────────────────────────── */}
+              <section className="about-why-section">
+                <div className="about-why-inner">
+                  <div className="about-why-left">
+                    <p className="about-section-eyebrow about-eyebrow-gold">Why UprisingX Esports</p>
+                    <h2 className="about-section-title">Your Journey<br /><span className="about-title-lime">Starts Here</span></h2>
+                    <div className="about-why-ctas">
+                      <Link to="/tournaments" className="about-btn-primary">
+                        Explore Tournaments <ArrowRight size={16} />
+                      </Link>
+                      <Link to="/auth/player/register" className="about-btn-ghost">
+                        Join UprisingX
+                      </Link>
+                    </div>
+                  </div>
+                  <div className="about-why-right">
+                    <p className="about-why-text">{WHY_UPRISING}</p>
+                    <ul className="about-why-list">
+                      {[
+                        'Verified anti-cheat lobbies',
+                        'Instant UPI prize payouts',
+                        'BGMI, Free Fire & more',
+                        'Community-first platform',
+                      ].map((item) => (
+                        <li key={item} className="about-why-list-item">
+                          <span className="about-why-check" aria-hidden="true">✓</span>
+                          {item}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              </section>
+
+            </div>
           </div>
         )}
       </div>

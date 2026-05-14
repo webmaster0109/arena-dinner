@@ -1,13 +1,23 @@
 from rest_framework import permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from django.conf import settings
 from config.rate_limits import hit_rate_limit, reject_response_for_rule
 
+from .auth_cookies import clear_auth_cookies, set_auth_cookies
 from .security import get_client_ip
 from .serializers import (
+    DiscordAuthSerializer,
+    DiscordConnectSerializer,
+    DiscordDisconnectSerializer,
+    FacebookAuthSerializer,
+    FacebookConnectSerializer,
+    FacebookDisconnectSerializer,
+    GoogleConnectSerializer,
+    GoogleDisconnectSerializer,
     GoogleAuthSerializer,
     LoginSerializer,
     PasswordResetConfirmSerializer,
@@ -20,6 +30,16 @@ from .serializers import (
 )
 
 
+def _cookie_auth_response(payload: dict, *, status_code=status.HTTP_200_OK) -> Response:
+    data = dict(payload)
+    access = data.pop("access", None)
+    refresh = data.pop("refresh", None)
+    response = Response(data, status=status_code)
+    if access:
+        set_auth_cookies(response, access=access, refresh=refresh)
+    return response
+
+
 class RegisterView(APIView):
     permission_classes = [permissions.AllowAny]
 
@@ -30,7 +50,12 @@ class RegisterView(APIView):
             return reject_response_for_rule("register", retry_after)
 
         serializer = RegisterSerializer(data=request.data, context={"request": request})
-        serializer.is_valid(raise_exception=True)
+        if not serializer.is_valid():
+            errors = serializer.errors
+            detail = errors.get("detail") if isinstance(errors, dict) else None
+            if isinstance(detail, list) and detail:
+                return Response({"detail": str(detail[0])}, status=status.HTTP_400_BAD_REQUEST)
+            return Response(errors, status=status.HTTP_400_BAD_REQUEST)
         user = serializer.save()
         return Response(
             {
@@ -117,7 +142,10 @@ class LoginView(TokenObtainPairView):
         allowed, retry_after = hit_rate_limit("login", login_identifier)
         if not allowed:
             return reject_response_for_rule("login", retry_after)
-        return super().post(request, *args, **kwargs)
+        response = super().post(request, *args, **kwargs)
+        if response.status_code >= 400:
+            return response
+        return _cookie_auth_response(response.data, status_code=response.status_code)
 
 
 class GoogleAuthView(APIView):
@@ -127,11 +155,96 @@ class GoogleAuthView(APIView):
         serializer = GoogleAuthSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
         payload = serializer.save()
+        return _cookie_auth_response(payload)
+
+
+class GoogleConnectView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        serializer = GoogleConnectSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
+        return Response(payload, status=status.HTTP_200_OK)
+
+    def delete(self, request):
+        serializer = GoogleDisconnectSerializer(data={}, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class FacebookAuthView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = FacebookAuthSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
+        return _cookie_auth_response(payload)
+
+
+class FacebookConnectView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        serializer = FacebookConnectSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
+        return Response(payload, status=status.HTTP_200_OK)
+
+    def delete(self, request):
+        serializer = FacebookDisconnectSerializer(data={}, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class DiscordAuthView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        serializer = DiscordAuthSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
+        return _cookie_auth_response(payload)
+
+
+class DiscordConnectView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        serializer = DiscordConnectSerializer(data=request.data, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
+        return Response(payload, status=status.HTTP_200_OK)
+
+    def delete(self, request):
+        serializer = DiscordDisconnectSerializer(data={}, context={"request": request})
+        serializer.is_valid(raise_exception=True)
+        payload = serializer.save()
         return Response(payload, status=status.HTTP_200_OK)
 
 
 class RefreshView(TokenRefreshView):
     permission_classes = [permissions.AllowAny]
+
+    def post(self, request, *args, **kwargs):
+        data = request.data.copy()
+        if not data.get("refresh"):
+            refresh_cookie = request.COOKIES.get(settings.JWT_REFRESH_COOKIE_NAME)
+            if refresh_cookie:
+                data["refresh"] = refresh_cookie
+
+        serializer = self.get_serializer(data=data)
+        try:
+            serializer.is_valid(raise_exception=True)
+        except TokenError as exc:
+            raise InvalidToken(exc.args[0]) from exc
+
+        response = _cookie_auth_response(serializer.validated_data)
+        response.data = {"detail": "Session refreshed."}
+        return response
 
 
 class MeView(APIView):
@@ -158,7 +271,9 @@ class MeView(APIView):
 
 
 class LogoutView(APIView):
-    permission_classes = [permissions.IsAuthenticated]
+    permission_classes = [permissions.AllowAny]
 
     def post(self, _request):
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        response = Response(status=status.HTTP_204_NO_CONTENT)
+        clear_auth_cookies(response)
+        return response

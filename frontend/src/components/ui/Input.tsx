@@ -54,7 +54,7 @@ export function Input({
           </span>
         )}
         {endAdornment && (
-          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500">
+          <span className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 z-10">
             {endAdornment}
           </span>
         )}

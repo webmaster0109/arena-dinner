@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BarChart3, CheckCircle2, Search, XCircle } from 'lucide-react';
+import { BarChart3, CheckCircle2, Search, ShieldAlert, XCircle } from 'lucide-react';
 import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
@@ -10,6 +10,8 @@ import {
   dashboardsApi,
   type AdminFinanceData,
   type AdminFinanceTransactionRecord,
+  type AdminPaymentRiskQueueData,
+  type PaymentRiskReviewRecord,
   type AdminWithdrawalData,
   type AdminWithdrawalRecord,
 } from '../../lib/api';
@@ -51,6 +53,15 @@ const DEFAULT_WITHDRAWAL_SUMMARY = {
   approved: 0,
   rejected: 0,
   total: 0,
+  risk_pending_review: 0,
+};
+
+const DEFAULT_RISK_SUMMARY = {
+  pending_review: 0,
+  approved: 0,
+  rejected: 0,
+  auto_cleared: 0,
+  total: 0,
 };
 
 export function AdminFinancePage() {
@@ -58,8 +69,10 @@ export function AdminFinancePage() {
   const [loading, setLoading] = useState(true);
   const [reconcilingId, setReconcilingId] = useState<string | null>(null);
   const [withdrawalActionId, setWithdrawalActionId] = useState<string | null>(null);
+  const [riskDecisionId, setRiskDecisionId] = useState<string | null>(null);
   const [data, setData] = useState<AdminFinanceData | null>(null);
   const [withdrawalsData, setWithdrawalsData] = useState<AdminWithdrawalData | null>(null);
+  const [riskQueueData, setRiskQueueData] = useState<AdminPaymentRiskQueueData | null>(null);
   const [filters, setFilters] = useState({
     status: 'all',
     type: 'all',
@@ -74,13 +87,15 @@ export function AdminFinancePage() {
     nextFilters = filters,
     nextWithdrawalStatus = withdrawalStatusFilter
   ) => {
-    const [financeResponse, withdrawalResponse] = await Promise.all([
+    const [financeResponse, withdrawalResponse, riskResponse] = await Promise.all([
       dashboardsApi.adminFinance(nextFilters),
       dashboardsApi.adminWithdrawals({ status: nextWithdrawalStatus }),
+      dashboardsApi.adminPaymentRiskQueue({ status: 'pending_review' }),
     ]);
     if (!activeRef || activeRef.active) {
       setData(financeResponse);
       setWithdrawalsData(withdrawalResponse);
+      setRiskQueueData(riskResponse);
     }
   }, [filters, withdrawalStatusFilter]);
 
@@ -143,10 +158,28 @@ export function AdminFinancePage() {
     }
   };
 
+  const handleRiskDecision = async (
+    review: PaymentRiskReviewRecord,
+    decision: 'approved' | 'rejected',
+  ) => {
+    setRiskDecisionId(review.id);
+    try {
+      await dashboardsApi.decideAdminPaymentRiskReview(review.id, { decision });
+      notify('success', `Risk ${decision}`, `Risk item ${review.id.slice(0, 8)} updated.`);
+      await loadFinance();
+    } catch (error) {
+      notify('warning', 'Risk decision failed', error instanceof Error ? error.message : 'Unable to update risk review');
+    } finally {
+      setRiskDecisionId(null);
+    }
+  };
+
   const summary = useMemo(() => data?.summary ?? DEFAULT_FINANCE_SUMMARY, [data]);
   const transactions = data?.transactions ?? [];
   const withdrawals = withdrawalsData?.results ?? [];
   const withdrawalSummary = withdrawalsData?.summary ?? DEFAULT_WITHDRAWAL_SUMMARY;
+  const riskSummary = riskQueueData?.summary ?? DEFAULT_RISK_SUMMARY;
+  const riskQueue = riskQueueData?.results ?? [];
 
   const tiles = useMemo(
     () => [
@@ -214,7 +247,7 @@ export function AdminFinancePage() {
         </Card>
 
         <Card>
-          <CardBody className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+          <CardBody className="grid grid-cols-1 sm:grid-cols-5 gap-3">
             <div className="rounded-lg border border-arena-border bg-arena-bg/60 p-3">
               <p className="text-2xs uppercase tracking-wider text-slate-500">Total Withdrawals</p>
               <p className="text-lg font-bold text-white mt-1">{withdrawalSummary.total}</p>
@@ -231,6 +264,98 @@ export function AdminFinancePage() {
               <p className="text-2xs uppercase tracking-wider text-slate-500">Rejected</p>
               <p className="text-lg font-bold text-danger-400 mt-1">{withdrawalSummary.rejected}</p>
             </div>
+            <div className="rounded-lg border border-arena-border bg-arena-bg/60 p-3">
+              <p className="text-2xs uppercase tracking-wider text-slate-500">Risk Pending</p>
+              <p className="text-lg font-bold text-cyan-300 mt-1">{withdrawalSummary.risk_pending_review ?? 0}</p>
+            </div>
+          </CardBody>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-display text-lg font-bold text-white inline-flex items-center gap-2">
+                <ShieldAlert size={16} className="text-cyan-300" />
+                Risk Review Queue
+              </h2>
+              <p className="text-xs text-slate-500">
+                Pending {riskSummary.pending_review} • Approved {riskSummary.approved} • Rejected {riskSummary.rejected}
+              </p>
+            </div>
+          </CardHeader>
+          <CardBody className="p-0">
+            {loading ? (
+              <div className="arena-table-wrap">
+                <table className="w-full min-w-[760px]">
+                  <tbody>
+                    <SkeletonTableRows rows={5} cols={6} />
+                  </tbody>
+                </table>
+              </div>
+            ) : riskQueue.length === 0 ? (
+              <div className="px-5 py-8 text-sm text-slate-500">No pending risk reviews.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[760px]">
+                  <thead>
+                    <tr className="border-b border-arena-border">
+                      <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">User</th>
+                      <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Type</th>
+                      <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Score</th>
+                      <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Level</th>
+                      <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Created</th>
+                      <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {riskQueue.map((review) => (
+                      <tr key={review.id} className="border-b border-arena-border/50 last:border-0 hover:bg-arena-hover transition-colors">
+                        <td className="px-5 py-3">
+                          <p className="text-sm text-white">{review.user?.username ?? 'Unknown'}</p>
+                          <p className="text-2xs text-slate-500">{review.user?.email ?? '—'}</p>
+                        </td>
+                        <td className="px-5 py-3 text-sm text-slate-300 capitalize">{review.risk_type.replace('_', ' ')}</td>
+                        <td className="px-5 py-3 text-right text-sm font-bold text-white">{review.score}</td>
+                        <td className="px-5 py-3 text-right text-sm">
+                          <span className={`capitalize ${
+                            review.risk_level === 'critical'
+                              ? 'text-danger-400'
+                              : review.risk_level === 'high'
+                                ? 'text-warning-400'
+                                : review.risk_level === 'medium'
+                                  ? 'text-cyan-300'
+                                  : 'text-success-400'
+                          }`}>
+                            {review.risk_level}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3 text-right text-sm text-slate-500">{formatDateTime(review.created_at)}</td>
+                        <td className="px-5 py-3 text-right">
+                          <div className="inline-flex gap-2">
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              loading={riskDecisionId === review.id}
+                              onClick={() => handleRiskDecision(review, 'approved')}
+                            >
+                              Approve
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              loading={riskDecisionId === review.id}
+                              onClick={() => handleRiskDecision(review, 'rejected')}
+                            >
+                              Reject
+                            </Button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </CardBody>
         </Card>
 
@@ -294,6 +419,18 @@ export function AdminFinancePage() {
                       <td className="px-5 py-3 text-sm text-slate-300">
                         <p>{transaction.external_reference || '—'}</p>
                         <p className="text-2xs text-slate-500 truncate max-w-[260px]">{transaction.description}</p>
+                        <div className="mt-1 flex flex-wrap gap-1 justify-start">
+                          {transaction.invoice_number && (
+                            <span className="text-[10px] uppercase tracking-wider text-cyan-300 border border-cyan-500/30 bg-cyan-500/10 rounded px-1.5 py-0.5">
+                              {transaction.invoice_number}
+                            </span>
+                          )}
+                          {transaction.promo_code && (
+                            <span className="text-[10px] uppercase tracking-wider text-gold-300 border border-gold-500/30 bg-gold-500/10 rounded px-1.5 py-0.5">
+                              {transaction.promo_code}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-5 py-3 text-right text-sm font-bold text-white">{formatCurrency(transaction.amount)}</td>
                       <td className="px-5 py-3 text-right text-sm">
@@ -377,12 +514,13 @@ export function AdminFinancePage() {
               <div className="px-5 py-8 text-sm text-slate-500">No withdrawal requests available.</div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[760px]">
+                <table className="w-full min-w-[860px]">
                   <thead>
                     <tr className="border-b border-arena-border">
                       <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Player</th>
                       <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Amount</th>
                       <th className="text-left text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Destination</th>
+                      <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Risk</th>
                       <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Status</th>
                       <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Requested</th>
                       <th className="text-right text-2xs uppercase tracking-wider text-slate-500 px-5 py-3">Action</th>
@@ -399,6 +537,23 @@ export function AdminFinancePage() {
                         <td className="px-5 py-3 text-sm text-slate-300">
                           <p className="capitalize text-white">{withdrawal.payout_method ?? 'unknown'}</p>
                           <p className="text-2xs text-slate-500">{getWithdrawalDestination(withdrawal)}</p>
+                        </td>
+                        <td className="px-5 py-3 text-right text-sm">
+                          {withdrawal.risk_review ? (
+                            <span className={`capitalize ${
+                              withdrawal.risk_review.risk_level === 'critical'
+                                ? 'text-danger-400'
+                                : withdrawal.risk_review.risk_level === 'high'
+                                  ? 'text-warning-400'
+                                  : withdrawal.risk_review.risk_level === 'medium'
+                                    ? 'text-cyan-300'
+                                    : 'text-success-400'
+                            }`}>
+                              {withdrawal.risk_review.risk_level}
+                            </span>
+                          ) : (
+                            <span className="text-2xs text-slate-500">—</span>
+                          )}
                         </td>
                         <td className="px-5 py-3 text-right text-sm">
                           {withdrawal.status === 'approved' && <span className="text-success-400">Approved</span>}

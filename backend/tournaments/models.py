@@ -29,6 +29,7 @@ class Tournament(models.Model):
     class GameType(models.TextChoices):
         BGMI = "bgmi", "BGMI"
         FREEFIRE = "freefire", "Free Fire"
+        COD_MOBILE = "cod_mobile", "COD Mobile"
 
     class Status(models.TextChoices):
         DRAFT = "draft", "Draft"
@@ -45,6 +46,13 @@ class Tournament(models.Model):
     class ApprovalMode(models.TextChoices):
         AUTO = "auto", "Auto"
         MANUAL = "manual", "Manual"
+
+    class FlowState(models.TextChoices):
+        NEXT_MATCH_PENDING = "next_match_pending", "Next Match Pending"
+        MATCH_LIVE = "match_live", "Match Live"
+        MATCH_COMPLETED = "match_completed", "Match Completed"
+        PAUSED = "paused", "Paused"
+        TOURNAMENT_COMPLETED = "tournament_completed", "Tournament Completed"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     tenant = models.ForeignKey(Tenant, on_delete=models.SET_NULL, related_name="tournaments", null=True, blank=True)
@@ -68,14 +76,247 @@ class Tournament(models.Model):
     is_private = models.BooleanField(default=False)
     private_code = models.CharField(max_length=64, blank=True, null=True)
     approval_mode = models.CharField(max_length=10, choices=ApprovalMode.choices, default=ApprovalMode.AUTO)
+    flow_state = models.CharField(
+        max_length=32,
+        choices=FlowState.choices,
+        default=FlowState.NEXT_MATCH_PENDING,
+    )
+    template = models.ForeignKey(
+        "TournamentTemplate",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="generated_tournaments",
+    )
+    paused_at = models.DateTimeField(blank=True, null=True)
+    resumed_at = models.DateTimeField(blank=True, null=True)
+    last_match_completed_at = models.DateTimeField(blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(
+                fields=["status", "game", "start_date"],
+                condition=models.Q(is_private=False),
+                name="tour_pub_cal_game_start_idx",
+            ),
+            models.Index(
+                fields=["status", "registration_deadline"],
+                condition=models.Q(is_private=False),
+                name="tour_pub_cal_deadline_idx",
+            ),
+        ]
 
     def __str__(self):
         return self.title
+
+
+class TournamentTemplate(models.Model):
+    class PresetKey(models.TextChoices):
+        CUSTOM = "custom", "Custom"
+        BGMI = "bgmi", "BGMI"
+        FREEFIRE = "freefire", "Free Fire"
+        COD_MOBILE = "cod_mobile", "COD Mobile"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organizer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="tournament_templates",
+    )
+    tenant = models.ForeignKey(
+        Tenant,
+        on_delete=models.SET_NULL,
+        related_name="tournament_templates",
+        null=True,
+        blank=True,
+    )
+    name = models.CharField(max_length=120)
+    description = models.TextField(blank=True, null=True)
+    preset_key = models.CharField(
+        max_length=20,
+        choices=PresetKey.choices,
+        default=PresetKey.CUSTOM,
+    )
+    game = models.CharField(max_length=20, choices=Tournament.GameType.choices)
+    team_size = models.CharField(
+        max_length=10,
+        choices=Tournament.TeamSize.choices,
+        default=Tournament.TeamSize.SQUAD,
+    )
+    total_slots = models.PositiveIntegerField(default=32)
+    entry_fee = models.IntegerField(default=0)
+    prize_pool = models.IntegerField(default=0)
+    prize_distribution = models.JSONField(blank=True, null=True)
+    mvp_prize = models.IntegerField(default=0)
+    rules = models.TextField(blank=True, null=True)
+    rule_pack = models.JSONField(default=dict, blank=True)
+    payout_split_rules = models.JSONField(default=dict, blank=True)
+    approval_mode = models.CharField(
+        max_length=10,
+        choices=Tournament.ApprovalMode.choices,
+        default=Tournament.ApprovalMode.AUTO,
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organizer", "tenant", "name"],
+                name="unique_template_name_per_organizer_tenant",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["organizer", "game", "-updated_at"], name="tmpl_org_game_updated_idx"),
+            models.Index(fields=["tenant", "is_active"], name="tmpl_tenant_active_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.get_game_display()})"
+
+
+class TournamentBrandingKit(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tournament = models.OneToOneField(
+        Tournament,
+        on_delete=models.CASCADE,
+        related_name="branding_kit",
+    )
+    primary_color = models.CharField(max_length=16, default="#f59e0b")
+    secondary_color = models.CharField(max_length=16, default="#0ea5e9")
+    accent_color = models.CharField(max_length=16, default="#22c55e")
+    logo_url = models.URLField(blank=True, null=True)
+    header_text = models.CharField(max_length=120, blank=True, null=True)
+    footer_text = models.CharField(max_length=160, blank=True, null=True)
+    is_enabled = models.BooleanField(default=False)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="updated_tournament_branding_kits",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-updated_at"]
+        indexes = [
+            models.Index(fields=["is_enabled", "-updated_at"], name="tbrand_enabled_updated_idx"),
+        ]
+
+    def __str__(self):
+        return f"branding:{self.tournament_id}"
+
+
+class TournamentSponsorSlot(models.Model):
+    class Placement(models.TextChoices):
+        HERO = "hero", "Hero"
+        SIDEBAR = "sidebar", "Sidebar"
+        FOOTER = "footer", "Footer"
+        BRACKET = "bracket", "Bracket"
+        STREAM = "stream", "Stream Overlay"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tournament = models.ForeignKey(
+        Tournament,
+        on_delete=models.CASCADE,
+        related_name="sponsor_slots",
+    )
+    tenant = models.ForeignKey(
+        Tenant,
+        on_delete=models.SET_NULL,
+        related_name="sponsor_slots",
+        null=True,
+        blank=True,
+    )
+    sponsor_name = models.CharField(max_length=120)
+    slot_name = models.CharField(max_length=120)
+    placement = models.CharField(max_length=16, choices=Placement.choices, default=Placement.SIDEBAR)
+    image_url = models.URLField()
+    click_url = models.URLField(blank=True, null=True)
+    cta_text = models.CharField(max_length=60, blank=True, null=True)
+    priority = models.PositiveSmallIntegerField(default=100)
+    is_active = models.BooleanField(default=True)
+    starts_at = models.DateTimeField(blank=True, null=True)
+    ends_at = models.DateTimeField(blank=True, null=True)
+    max_impressions = models.PositiveIntegerField(blank=True, null=True)
+    impressions_count = models.PositiveIntegerField(default=0)
+    clicks_count = models.PositiveIntegerField(default=0)
+    metadata = models.JSONField(default=dict, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_tournament_sponsor_slots",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["priority", "-created_at"]
+        indexes = [
+            models.Index(fields=["tournament", "is_active", "placement"], name="tslot_tour_active_place_idx"),
+            models.Index(fields=["tenant", "is_active"], name="tslot_tenant_active_idx"),
+            models.Index(fields=["starts_at", "ends_at"], name="tslot_window_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tournament", "slot_name"],
+                name="unique_sponsor_slot_name_per_tournament",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.tournament_id}:{self.slot_name}"
+
+
+class TournamentSponsorImpression(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    slot = models.ForeignKey(
+        TournamentSponsorSlot,
+        on_delete=models.CASCADE,
+        related_name="impressions",
+    )
+    tournament = models.ForeignKey(
+        Tournament,
+        on_delete=models.CASCADE,
+        related_name="sponsor_impressions",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="sponsor_impressions",
+    )
+    fingerprint_hash = models.CharField(max_length=64)
+    bucket_hour = models.DateTimeField()
+    referrer = models.CharField(max_length=255, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["slot", "-created_at"], name="simp_slot_time_idx"),
+            models.Index(fields=["tournament", "-created_at"], name="simp_tour_time_idx"),
+            models.Index(fields=["bucket_hour"], name="simp_bucket_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["slot", "bucket_hour", "fingerprint_hash"],
+                name="unique_sponsor_impression_bucket_fingerprint",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.slot_id}:{self.bucket_hour.isoformat()}"
 
 
 class Team(models.Model):
@@ -354,16 +595,30 @@ class KillFeedEvent(models.Model):
 class Notification(models.Model):
     class Kind(models.TextChoices):
         INFO = "info", "Info"
+        TOURNAMENT = "tournament", "Tournament"
         SUCCESS = "success", "Success"
         WARNING = "warning", "Warning"
         ELIMINATION = "elimination", "Elimination"
         PRIZE = "prize", "Prize"
 
+    class Category(models.TextChoices):
+        GENERAL = "general", "General"
+        TOURNAMENT_START = "tournament_start", "Tournament Start"
+        PAYMENT_STATUS = "payment_status", "Payment Status"
+        TICKET_REPLY = "ticket_reply", "Ticket Reply"
+        WITHDRAWAL_STATUS = "withdrawal_status", "Withdrawal Status"
+        MATCH_UPDATE = "match_update", "Match Update"
+        REWARD = "reward", "Reward"
+        ACCOUNT = "account", "Account"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notifications")
     type = models.CharField(max_length=20, choices=Kind.choices)
+    category = models.CharField(max_length=32, choices=Category.choices, default=Category.GENERAL)
     title = models.CharField(max_length=150)
     message = models.TextField()
+    action_url = models.CharField(max_length=255, blank=True, null=True)
+    metadata = models.JSONField(default=dict, blank=True)
     is_read = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -381,6 +636,8 @@ class Transaction(models.Model):
         REFUND = "refund", "Refund"
         DEPOSIT = "deposit", "Deposit"
         REFERRAL_BONUS = "referral_bonus", "Referral Bonus"
+        ACHIEVEMENT_REWARD = "achievement_reward", "Achievement Reward"
+        PROMO_BONUS = "promo_bonus", "Promo Bonus"
 
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -591,5 +848,182 @@ class EmailEventLog(models.Model):
                 fields=["user", "event_key"],
                 condition=models.Q(tournament__isnull=True),
                 name="unique_user_email_event_without_tournament",
+            ),
+        ]
+
+
+class WinnerEmailDeliveryLog(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tournament = models.ForeignKey(
+        Tournament,
+        on_delete=models.CASCADE,
+        related_name="winner_email_logs",
+    )
+    distribution = models.ForeignKey(
+        PrizeDistribution,
+        on_delete=models.CASCADE,
+        related_name="winner_email_logs",
+    )
+    distribution_entry = models.OneToOneField(
+        PrizeDistributionEntry,
+        on_delete=models.CASCADE,
+        related_name="winner_email_log",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="winner_email_logs",
+    )
+    event_key = models.CharField(max_length=160, unique=True)
+    email_to = models.EmailField()
+    position = models.PositiveSmallIntegerField()
+    prize_amount = models.IntegerField(default=0)
+    payload = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    attempt_count = models.PositiveIntegerField(default=0)
+    last_attempt_at = models.DateTimeField(blank=True, null=True)
+    sent_at = models.DateTimeField(blank=True, null=True)
+    failed_at = models.DateTimeField(blank=True, null=True)
+    last_error = models.CharField(max_length=255, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["tournament", "-created_at"], name="win_email_tour_time_idx"),
+            models.Index(fields=["distribution", "-created_at"], name="win_email_dist_time_idx"),
+            models.Index(fields=["status", "-updated_at"], name="win_email_status_time_idx"),
+        ]
+
+
+class RoomCodeEmailDispatch(models.Model):
+    class RecipientMode(models.TextChoices):
+        TEAM_CAPTAINS = "team_captains", "Team Captains"
+        TEAM_PLAYERS = "team_players", "All Team Players"
+        SELECTED_TEAM_CAPTAINS = "selected_team_captains", "Selected Team Captains"
+        SELECTED_TEAM_PLAYERS = "selected_team_players", "Selected Team Players"
+        SOLO_PLAYERS = "solo_players", "Solo Players"
+        SELECTED_SOLO_PLAYERS = "selected_solo_players", "Selected Solo Players"
+
+    class Status(models.TextChoices):
+        SENT = "sent", "Sent"
+        PARTIAL = "partial", "Partial"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tournament = models.ForeignKey(
+        Tournament,
+        on_delete=models.CASCADE,
+        related_name="room_code_dispatches",
+    )
+    match = models.ForeignKey(
+        Match,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="room_code_dispatches",
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="room_code_dispatches",
+    )
+    recipient_mode = models.CharField(max_length=32, choices=RecipientMode.choices)
+    recipient_filters = models.JSONField(default=dict, blank=True)
+    match_number = models.PositiveIntegerField()
+    room_code = models.CharField(max_length=80)
+    room_password = models.CharField(max_length=80, blank=True, null=True)
+    instructions = models.TextField(blank=True, null=True)
+    custom_message = models.TextField(blank=True, null=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.SENT)
+    total_recipients = models.PositiveIntegerField(default=0)
+    sent_count = models.PositiveIntegerField(default=0)
+    failed_count = models.PositiveIntegerField(default=0)
+    sent_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["tournament", "-created_at"], name="room_mail_tour_time_idx"),
+            models.Index(fields=["status", "-updated_at"], name="room_mail_stat_time_idx"),
+            models.Index(fields=["match_number", "-created_at"], name="room_mail_match_time_idx"),
+        ]
+
+
+class RoomCodeEmailDelivery(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+        SKIPPED = "skipped", "Skipped"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    dispatch = models.ForeignKey(
+        RoomCodeEmailDispatch,
+        on_delete=models.CASCADE,
+        related_name="deliveries",
+    )
+    tournament = models.ForeignKey(
+        Tournament,
+        on_delete=models.CASCADE,
+        related_name="room_code_email_deliveries",
+    )
+    match = models.ForeignKey(
+        Match,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="room_code_email_deliveries",
+    )
+    team = models.ForeignKey(
+        Team,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="room_code_email_deliveries",
+    )
+    recipient_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="room_code_email_deliveries",
+    )
+    recipient_email = models.EmailField()
+    recipient_username = models.CharField(max_length=150, blank=True, null=True)
+    event_key = models.CharField(max_length=180, unique=True)
+    payload = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    attempt_count = models.PositiveIntegerField(default=0)
+    last_attempt_at = models.DateTimeField(blank=True, null=True)
+    sent_at = models.DateTimeField(blank=True, null=True)
+    failed_at = models.DateTimeField(blank=True, null=True)
+    error_message = models.CharField(max_length=255, blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["dispatch", "-created_at"], name="room_mail_disp_time_idx"),
+            models.Index(fields=["tournament", "-created_at"], name="room_mail_del_tour_idx"),
+            models.Index(fields=["status", "-updated_at"], name="room_mail_del_stat_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["dispatch", "recipient_email"],
+                name="room_disp_email_unique",
             ),
         ]

@@ -6,9 +6,10 @@ from django.contrib.auth import get_user_model
 from django.utils import timezone
 
 from config.email_events import send_support_ticket_update_email
+from push_notifications.services import queue_web_push_for_notifications
 from tournaments.models import Notification
 
-from .models import SupportTicket, TicketStatusEvent
+from .models import ContactSubmission, SupportTicket, TicketStatusEvent
 
 try:
     from celery import shared_task
@@ -46,6 +47,16 @@ def send_support_ticket_update_email_task(*, ticket_id: str, to_user_id: str, su
 
 
 @shared_task
+def send_contact_submission_email_task(*, submission_id: str):
+    from .services import process_contact_submission_delivery
+
+    submission = ContactSubmission.objects.filter(id=submission_id).first()
+    if submission is None:
+        return False
+    return process_contact_submission_delivery(submission)
+
+
+@shared_task
 def auto_close_inactive_support_tickets():
     cutoff = timezone.now() - timedelta(days=7)
     tickets = list(
@@ -79,14 +90,18 @@ def auto_close_inactive_support_tickets():
             Notification(
                 user_id=ticket.user_id,
                 type=Notification.Kind.INFO,
+                category=Notification.Category.TICKET_REPLY,
                 title=f"Ticket {ticket.ticket_number} auto-closed",
                 message="Ticket closed due to inactivity. You can create a new ticket if the issue persists.",
+                action_url="/dashboard/help-center",
+                metadata={"ticket_id": str(ticket.id), "ticket_number": ticket.ticket_number},
             )
         )
 
     SupportTicket.objects.bulk_update(tickets, ["status", "closed_at", "updated_at"])
     TicketStatusEvent.objects.bulk_create(events)
-    Notification.objects.bulk_create(notifications)
+    created_notifications = Notification.objects.bulk_create(notifications)
+    queue_web_push_for_notifications(created_notifications)
     return len(tickets)
 
 
@@ -120,13 +135,17 @@ def notify_sla_breach_support_tickets():
                 Notification(
                     user_id=recipient_id,
                     type=Notification.Kind.WARNING,
+                    category=Notification.Category.TICKET_REPLY,
                     title=f"SLA breached: {ticket.ticket_number}",
                     message=f"Ticket exceeded SLA window ({ticket.get_category_display()}).",
+                    action_url="/admin/support",
+                    metadata={"ticket_id": str(ticket.id), "ticket_number": ticket.ticket_number},
                 )
             )
 
     SupportTicket.objects.bulk_update(overdue, ["sla_breach_notified_at", "updated_at"])
     if notifications:
-        Notification.objects.bulk_create(notifications)
+        created_notifications = Notification.objects.bulk_create(notifications)
+        queue_web_push_for_notifications(created_notifications)
 
     return len(overdue)

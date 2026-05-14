@@ -24,6 +24,7 @@ function getBadgeTone(index: number) {
 export function LeaderboardPage() {
   const [ongoingTournaments, setOngoingTournaments] = useState<Tournament[]>([]);
   const [leaderboards, setLeaderboards] = useState<Record<string, LeaderboardEntryApi[]>>({});
+  const [tournamentTeamLogos, setTournamentTeamLogos] = useState<Record<string, Record<string, string>>>({});
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -38,9 +39,24 @@ export function LeaderboardPage() {
         const leaderboardEntries = await Promise.all(
           tournaments.map(async (tournament) => [tournament.id, await tournamentsApi.leaderboard(tournament.id)] as const)
         );
+        const tournamentTeams = await Promise.all(
+          tournaments.map(async (tournament) => [tournament.id, await tournamentsApi.teams(tournament.id)] as const)
+        );
 
         if (!active) return;
         setLeaderboards(Object.fromEntries(leaderboardEntries));
+        setTournamentTeamLogos(
+          Object.fromEntries(
+            tournamentTeams.map(([tournamentId, teams]) => [
+              tournamentId,
+              Object.fromEntries(
+                teams
+                  .filter((team) => Boolean(team.logo_url))
+                  .map((team) => [team.id, team.logo_url as string])
+              ),
+            ])
+          )
+        );
       } finally {
         if (active) setLoading(false);
       }
@@ -79,6 +95,7 @@ export function LeaderboardPage() {
           ongoingTournaments.map((t) => {
             const gameConfig = getGameConfig(t.game);
             const entries = leaderboards[t.id] ?? [];
+            const logoByTeamId = tournamentTeamLogos[t.id] ?? {};
 
             return (
               <div key={t.id} className="arena-card overflow-hidden mb-6">
@@ -138,7 +155,16 @@ export function LeaderboardPage() {
                           </td>
                           <td className="px-4 py-3">
                             <span className="arena-team-cell">
-                              <span className={`arena-team-badge${getBadgeTone(i)}`}>{getTeamCode(row.team_name)}</span>
+                              {logoByTeamId[row.team_id] ? (
+                                <img
+                                  src={logoByTeamId[row.team_id]}
+                                  alt={`${row.team_name} logo`}
+                                  className="w-9 h-9 rounded-lg border border-arena-border/70 object-cover bg-arena-surface flex-shrink-0"
+                                  loading="lazy"
+                                />
+                              ) : (
+                                <span className={`arena-team-badge${getBadgeTone(i)}`}>{getTeamCode(row.team_name)}</span>
+                              )}
                               <span>
                                 <span className="arena-team-main">{row.team_name}</span>
                                 <span className="arena-team-sub">{gameConfig.label} · Live</span>

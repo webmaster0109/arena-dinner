@@ -27,18 +27,83 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
-SECRET_KEY = os.getenv(
-    "DJANGO_SECRET_KEY",
+def env_list(name: str, default: str = "") -> list[str]:
+    return [item.strip() for item in os.getenv(name, default).split(",") if item.strip()]
+
+
+def required_env(name: str, *, context: str) -> str:
+    value = (os.getenv(name) or "").strip()
+    if not value:
+        raise ImproperlyConfigured(f"{name} must be set for {context}.")
+    return value
+
+
+DEBUG = env_bool("DJANGO_DEBUG", False)
+
+DJANGO_SECRET_KEY_PLACEHOLDERS = {
     "change-me-in-production-change-me-in-production",
+    "replace-with-long-secure-secret-at-least-32-bytes",
+}
+DJANGO_JWT_SIGNING_KEY_PLACEHOLDERS = {
+    *DJANGO_SECRET_KEY_PLACEHOLDERS,
+    "replace-with-long-jwt-signing-key-at-least-32-bytes",
+}
+
+
+def require_configured_secret(
+    name: str,
+    value: str | None,
+    *,
+    placeholders: set[str],
+    min_bytes: int = 32,
+) -> str:
+    configured = (value or "").strip()
+    if not configured:
+        raise ImproperlyConfigured(f"{name} must be set.")
+    if configured in placeholders:
+        raise ImproperlyConfigured(f"{name} must not use a placeholder value.")
+    if len(configured.encode("utf-8")) < min_bytes:
+        raise ImproperlyConfigured(f"{name} must be at least {min_bytes} bytes.")
+    return configured
+
+
+def require_distinct_secret(
+    name: str,
+    value: str,
+    other_name: str,
+    other_value: str,
+) -> None:
+    if value == other_value:
+        raise ImproperlyConfigured(f"{name} must be different from {other_name}.")
+
+
+SECRET_KEY = require_configured_secret(
+    "DJANGO_SECRET_KEY",
+    os.getenv("DJANGO_SECRET_KEY"),
+    placeholders=DJANGO_SECRET_KEY_PLACEHOLDERS,
 )
-JWT_SIGNING_KEY = os.getenv("DJANGO_JWT_SIGNING_KEY", SECRET_KEY)
+JWT_SIGNING_KEY = require_configured_secret(
+    "DJANGO_JWT_SIGNING_KEY",
+    os.getenv("DJANGO_JWT_SIGNING_KEY"),
+    placeholders=DJANGO_JWT_SIGNING_KEY_PLACEHOLDERS,
+)
+require_distinct_secret(
+    "DJANGO_JWT_SIGNING_KEY",
+    JWT_SIGNING_KEY,
+    "DJANGO_SECRET_KEY",
+    SECRET_KEY,
+)
 
-if len(JWT_SIGNING_KEY.encode("utf-8")) < 32:
-    raise ImproperlyConfigured("DJANGO_JWT_SIGNING_KEY must be at least 32 bytes for HS256.")
+ALLOWED_HOSTS = env_list("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
+if not DEBUG and "*" in ALLOWED_HOSTS:
+    raise ImproperlyConfigured("DJANGO_ALLOWED_HOSTS cannot include '*' when DJANGO_DEBUG is false.")
 
-DEBUG = env_bool("DJANGO_DEBUG", True)
-
-ALLOWED_HOSTS = [host.strip() for host in os.getenv("DJANGO_ALLOWED_HOSTS", "*").split(",") if host.strip()]
+TRUSTED_PROXY_IPS = env_list("DJANGO_TRUSTED_PROXY_IPS")
+TRUST_PROXY_HEADERS = env_bool("DJANGO_TRUST_PROXY_HEADERS", bool(TRUSTED_PROXY_IPS))
+if TRUST_PROXY_HEADERS and not TRUSTED_PROXY_IPS and not DEBUG:
+    raise ImproperlyConfigured(
+        "DJANGO_TRUSTED_PROXY_IPS must be set before trusting forwarded proxy headers in production."
+    )
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -55,6 +120,8 @@ INSTALLED_APPS = [
     "accounts",
     "tournaments",
     "referrals",
+    "achievements.apps.AchievementsConfig",
+    "push_notifications.apps.PushNotificationsConfig",
     "dashboards",
     "news.apps.NewsConfig",
     "uploads.apps.UploadsConfig",
@@ -103,16 +170,28 @@ TEMPLATES = [
 WSGI_APPLICATION = "config.wsgi.application"
 ASGI_APPLICATION = "config.asgi.application"
 
+DB_ENGINE = (os.getenv("DB_ENGINE", "postgres") or "").strip().lower()
+if DB_ENGINE not in {"postgres", "postgresql"}:
+    raise ImproperlyConfigured(
+        "Only PostgreSQL is supported. Set DB_ENGINE=postgres and configure DB_NAME, DB_USER, and DB_HOST."
+    )
+
+DB_NAME = required_env("DB_NAME", context="PostgreSQL")
+DB_USER = required_env("DB_USER", context="PostgreSQL")
+DB_HOST = required_env("DB_HOST", context="PostgreSQL")
+DB_PORT = (os.getenv("DB_PORT") or "5432").strip() or "5432"
+DB_SSL_MODE = (os.getenv("SSL_MODE") or "require").strip() or "require"
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.getenv("DB_NAME"),
-        "USER": os.getenv("DB_USER"),
+        "NAME": DB_NAME,
+        "USER": DB_USER,
         "PASSWORD": os.getenv("DB_PASSWORD"),
-        "HOST": os.getenv("DB_HOST"),
-        "PORT": os.getenv("DB_PORT", "5432"),
+        "HOST": DB_HOST,
+        "PORT": DB_PORT,
         "OPTIONS": {
-            "sslmode": os.getenv("SSL_MODE", "require"),
+            "sslmode": DB_SSL_MODE,
         },
     }
 }
@@ -121,13 +200,13 @@ DATABASES = {
 if os.getenv("DB_REPLICA_HOST"):
     DATABASES["replica"] = {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.getenv("DB_REPLICA_NAME", os.getenv("DB_NAME")),
-        "USER": os.getenv("DB_REPLICA_USER", os.getenv("DB_USER")),
+        "NAME": os.getenv("DB_REPLICA_NAME", DB_NAME),
+        "USER": os.getenv("DB_REPLICA_USER", DB_USER),
         "PASSWORD": os.getenv("DB_REPLICA_PASSWORD", os.getenv("DB_PASSWORD")),
         "HOST": os.getenv("DB_REPLICA_HOST"),
         "PORT": os.getenv("DB_REPLICA_PORT", "5432"),
         "OPTIONS": {
-            "sslmode": os.getenv("SSL_MODE", "require"),
+            "sslmode": DB_SSL_MODE,
         },
         "TEST": {
             # Point replica at default DB during test runs — no second DB needed.
@@ -161,6 +240,7 @@ CORS_ALLOWED_ORIGINS = [
     if origin.strip()
 ]
 CORS_ALLOW_HEADERS = [*default_headers, "x-device-id"]
+CORS_ALLOW_CREDENTIALS = env_bool("DJANGO_CORS_ALLOW_CREDENTIALS", True)
 
 CSRF_TRUSTED_ORIGINS = [
     origin.strip()
@@ -170,7 +250,7 @@ CSRF_TRUSTED_ORIGINS = [
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "rest_framework_simplejwt.authentication.JWTAuthentication",
+        "accounts.authentication.CookieJWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticatedOrReadOnly",
@@ -186,8 +266,29 @@ SIMPLE_JWT = {
     "SIGNING_KEY": JWT_SIGNING_KEY,
 }
 
+JWT_ACCESS_COOKIE_NAME = os.getenv("JWT_ACCESS_COOKIE_NAME", "arena_access_token").strip() or "arena_access_token"
+JWT_REFRESH_COOKIE_NAME = os.getenv("JWT_REFRESH_COOKIE_NAME", "arena_refresh_token").strip() or "arena_refresh_token"
+JWT_COOKIE_SECURE = env_bool("JWT_COOKIE_SECURE", not DEBUG)
+JWT_COOKIE_SAMESITE = os.getenv("JWT_COOKIE_SAMESITE", "Lax").strip() or "Lax"
+if JWT_COOKIE_SAMESITE not in {"Lax", "Strict", "None"}:
+    raise ImproperlyConfigured("JWT_COOKIE_SAMESITE must be one of Lax, Strict, or None.")
+if JWT_COOKIE_SAMESITE == "None" and not JWT_COOKIE_SECURE and not DEBUG:
+    raise ImproperlyConfigured("JWT_COOKIE_SECURE must be true when JWT_COOKIE_SAMESITE=None in production.")
+JWT_COOKIE_DOMAIN = os.getenv("JWT_COOKIE_DOMAIN", "").strip()
+JWT_ACCESS_COOKIE_PATH = os.getenv("JWT_ACCESS_COOKIE_PATH", "/").strip() or "/"
+JWT_REFRESH_COOKIE_PATH = os.getenv("JWT_REFRESH_COOKIE_PATH", "/api/auth/").strip() or "/api/auth/"
+
 APP_BASE_URL = os.getenv("APP_BASE_URL", "http://localhost:5173").rstrip("/")
 BACKEND_BASE_URL = os.getenv("BACKEND_BASE_URL", "http://localhost:8000").rstrip("/")
+WEBSOCKET_ALLOWED_ORIGINS = env_list("DJANGO_WEBSOCKET_ALLOWED_ORIGINS")
+if not WEBSOCKET_ALLOWED_ORIGINS:
+    WEBSOCKET_ALLOWED_ORIGINS = sorted(
+        {
+            origin.rstrip("/")
+            for origin in [APP_BASE_URL, *CORS_ALLOWED_ORIGINS, *CSRF_TRUSTED_ORIGINS]
+            if origin
+        }
+    )
 
 # EMAIL_BACKEND = "anymail.backends.resend.EmailBackend"
 # ANYMAIL = {
@@ -202,7 +303,14 @@ MATCH_DEFAULT_DURATION_MINUTES = env_int("MATCH_DEFAULT_DURATION_MINUTES", 50)
 REFERRAL_MAX_PER_IP_24H = env_int("REFERRAL_MAX_PER_IP_24H", 12)
 REFERRAL_MAX_PER_DEVICE_24H = env_int("REFERRAL_MAX_PER_DEVICE_24H", 5)
 
-SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https") if TRUST_PROXY_HEADERS else None
+USE_X_FORWARDED_HOST = env_bool("DJANGO_USE_X_FORWARDED_HOST", False) if TRUST_PROXY_HEADERS else False
+SECURE_SSL_REDIRECT = env_bool("DJANGO_SECURE_SSL_REDIRECT", not DEBUG)
+SECURE_HSTS_SECONDS = env_int("DJANGO_SECURE_HSTS_SECONDS", 31536000 if not DEBUG else 0)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = env_bool("DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS", not DEBUG)
+SECURE_HSTS_PRELOAD = env_bool("DJANGO_SECURE_HSTS_PRELOAD", False)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+REFERRER_POLICY = "strict-origin-when-cross-origin"
 SESSION_COOKIE_SECURE = env_bool("DJANGO_SESSION_COOKIE_SECURE", not DEBUG)
 CSRF_COOKIE_SECURE = env_bool("DJANGO_CSRF_COOKIE_SECURE", not DEBUG)
 
@@ -213,8 +321,23 @@ EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", True)
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "jenniesep220@gmail.com").strip()
+CONTACT_US_RECIPIENTS = os.getenv("CONTACT_US_RECIPIENTS", "").strip()
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 RESEND_API_URL = os.getenv("RESEND_API_URL", "https://api.resend.com/emails").strip()
+
+WEB_PUSH_VAPID_PUBLIC_KEY = os.getenv("WEB_PUSH_VAPID_PUBLIC_KEY", "").strip()
+WEB_PUSH_VAPID_PRIVATE_KEY = os.getenv("WEB_PUSH_VAPID_PRIVATE_KEY", "").strip()
+WEB_PUSH_VAPID_SUBJECT = (
+    os.getenv("WEB_PUSH_VAPID_SUBJECT", f"mailto:{DEFAULT_FROM_EMAIL}").strip()
+    or f"mailto:{DEFAULT_FROM_EMAIL}"
+)
+WEB_PUSH_ENABLED = env_bool(
+    "WEB_PUSH_ENABLED",
+    bool(WEB_PUSH_VAPID_PUBLIC_KEY and WEB_PUSH_VAPID_PRIVATE_KEY),
+)
+WEB_PUSH_TTL_SECONDS = env_int("WEB_PUSH_TTL_SECONDS", 3600)
+WEB_PUSH_DEFAULT_ICON = os.getenv("WEB_PUSH_DEFAULT_ICON", "/vite.svg").strip() or "/vite.svg"
+WEB_PUSH_DEFAULT_BADGE = os.getenv("WEB_PUSH_DEFAULT_BADGE", WEB_PUSH_DEFAULT_ICON).strip() or WEB_PUSH_DEFAULT_ICON
 
 CASHFREE_APP_ID = os.getenv("CASHFREE_APP_ID", "").strip()
 CASHFREE_SECRET_KEY = os.getenv("CASHFREE_SECRET_KEY", "").strip()
@@ -257,7 +380,22 @@ GOOGLE_OAUTH_CLIENT_IDS = [
     if client_id.strip()
 ]
 
+FACEBOOK_APP_ID = os.getenv("FACEBOOK_APP_ID", "").strip()
+FACEBOOK_APP_SECRET = os.getenv("FACEBOOK_APP_SECRET", "").strip()
+DISCORD_CLIENT_ID = os.getenv("DISCORD_CLIENT_ID", "").strip()
+DISCORD_CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "").strip()
+DISCORD_OAUTH_REDIRECT_URIS = [
+    redirect_uri.strip()
+    for redirect_uri in os.getenv(
+        "DISCORD_OAUTH_REDIRECT_URIS",
+        f"{APP_BASE_URL}/auth/discord-callback.html",
+    ).split(",")
+    if redirect_uri.strip()
+]
+
 REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0").strip()
+RATE_LIMIT_FAIL_CLOSED = env_bool("RATE_LIMIT_FAIL_CLOSED", True)
+RATE_LIMIT_BACKEND_FAILURE_RETRY_AFTER_SECONDS = env_int("RATE_LIMIT_BACKEND_FAILURE_RETRY_AFTER_SECONDS", 60)
 OBS_SLOW_REQUEST_MS = env_int("OBS_SLOW_REQUEST_MS", 800)
 ASYNC_DB_ENABLED = env_bool("ASYNC_DB_ENABLED", False)
 ASYNC_DB_POOL_MIN_SIZE = int(os.getenv("ASYNC_DB_POOL_MIN_SIZE", "1"))

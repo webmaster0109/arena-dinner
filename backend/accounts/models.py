@@ -49,11 +49,29 @@ class User(AbstractUser):
     username = models.CharField(max_length=150, unique=True)
     email = models.EmailField(unique=True)
     role = models.CharField(max_length=20, choices=Role.choices, default=Role.PLAYER)
+    class Gender(models.TextChoices):
+        MALE = "male", "Male"
+        FEMALE = "female", "Female"
+        OTHER = "other", "Other"
+        PREFER_NOT_TO_SAY = "prefer_not_to_say", "Prefer not to say"
+
     display_name = models.CharField(max_length=150, blank=True, null=True)
+    full_name = models.CharField(max_length=200, blank=True, null=True)
+    dob = models.DateField(blank=True, null=True)
+    gender = models.CharField(max_length=20, choices=Gender.choices, blank=True, null=True)
     phone_number = models.CharField(max_length=20, blank=True, null=True)
     avatar_url = models.URLField(blank=True, null=True)
     bgmi_uid = models.CharField(max_length=64, blank=True, null=True)
     ff_uid = models.CharField(max_length=64, blank=True, null=True)
+    google_sub = models.CharField(max_length=64, unique=True, blank=True, null=True)
+    google_email = models.EmailField(blank=True, null=True)
+    google_linked_at = models.DateTimeField(blank=True, null=True)
+    facebook_id = models.CharField(max_length=64, unique=True, blank=True, null=True)
+    facebook_email = models.EmailField(blank=True, null=True)
+    facebook_linked_at = models.DateTimeField(blank=True, null=True)
+    discord_id = models.CharField(max_length=64, unique=True, blank=True, null=True)
+    discord_email = models.EmailField(blank=True, null=True)
+    discord_linked_at = models.DateTimeField(blank=True, null=True)
     deposit_balance = models.IntegerField(default=0)
     winning_balance = models.IntegerField(default=0)
     wallet_balance = models.IntegerField(default=0)

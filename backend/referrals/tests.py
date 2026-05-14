@@ -1,7 +1,13 @@
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 
-from referrals.models import Referral, ReferralCode, apply_referral_code
+from referrals.models import (
+    Referral,
+    ReferralCode,
+    SeasonPassClaim,
+    apply_referral_code,
+    finalize_referral_for_user_signup,
+)
 from referrals.services import ReferralValidationError, has_referral_cycle
 
 
@@ -62,3 +68,85 @@ class ReferralGraphValidationTests(TestCase):
         apply_referral_code(referee_one, code.code, source_ip="198.51.100.7")
         with self.assertRaisesMessage(ReferralValidationError, "Too many referrals from this IP. Try again later."):
             apply_referral_code(referee_two, code.code, source_ip="198.51.100.7")
+
+
+class ReferralMilestoneRewardTests(TestCase):
+    def _create_user(self, handle: str, phone: str | None = None):
+        User = get_user_model()
+        return User.objects.create_user(
+            email=f"{handle}@example.com",
+            username=handle,
+            password="StrongPass123!",
+            phone_number=phone,
+        )
+
+    def _invite_and_finalize(self, *, referrer, handle: str, phone: str):
+        referee = self._create_user(handle, phone=phone)
+        code = ReferralCode.get_or_create_for_user(referrer)
+        referral = apply_referral_code(referee, code.code)
+        self.assertIsNotNone(referral)
+        finalize_referral_for_user_signup(referee)
+        return Referral.objects.get(referee=referee)
+
+    def test_step_by_step_milestones_reset_counter(self):
+        referrer = self._create_user("milestone_referrer")
+
+        for idx in range(3):
+            self._invite_and_finalize(
+                referrer=referrer,
+                handle=f"rookie_{idx}",
+                phone=f"90000000{idx:02d}",
+            )
+
+        self.assertEqual(SeasonPassClaim.objects.filter(user=referrer).count(), 1)
+        first_claim = SeasonPassClaim.objects.filter(user=referrer).order_by("tier__tier_number").first()
+        assert first_claim is not None
+        self.assertEqual(first_claim.tier.tier_number, 1)
+        self.assertEqual(first_claim.reward_amount, 1500)
+        self.assertEqual(
+            Referral.objects.filter(
+                referrer=referrer,
+                status=Referral.Status.CONFIRMED,
+                milestone_claim__isnull=True,
+            ).count(),
+            0,
+        )
+
+        for idx in range(5):
+            self._invite_and_finalize(
+                referrer=referrer,
+                handle=f"amateur_{idx}",
+                phone=f"90100000{idx:02d}",
+            )
+
+        claims = SeasonPassClaim.objects.filter(user=referrer).order_by("tier__tier_number")
+        self.assertEqual(claims.count(), 2)
+        second_claim = claims.last()
+        assert second_claim is not None
+        self.assertEqual(second_claim.tier.tier_number, 2)
+        self.assertEqual(second_claim.reward_amount, 2500)
+
+        code = ReferralCode.get_or_create_for_user(referrer)
+        self.assertEqual(code.total_rewards_earned, 4000)
+
+        referrer.refresh_from_db()
+        self.assertEqual(referrer.deposit_balance, 4000)
+        self.assertEqual(referrer.wallet_balance, 4000)
+
+    def test_duplicate_phone_signup_marked_invalid(self):
+        referrer = self._create_user("phone_referrer")
+
+        first = self._invite_and_finalize(
+            referrer=referrer,
+            handle="first_unique_ref",
+            phone="9887766554",
+        )
+        self.assertEqual(first.status, Referral.Status.CONFIRMED)
+
+        second = self._invite_and_finalize(
+            referrer=referrer,
+            handle="second_duplicate_ref",
+            phone="9887766554",
+        )
+        self.assertEqual(second.status, Referral.Status.INVALID)
+        self.assertIn(second.invalid_reason, {"duplicate_phone", "duplicate_identity"})

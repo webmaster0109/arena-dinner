@@ -28,6 +28,7 @@ export function AppFooter() {
             <h4 className="text-[11px] uppercase tracking-[0.22em] text-slate-500 font-mono mb-4">Compete</h4>
             <ul className="space-y-2.5 text-[13px] text-slate-300">
               <li><Link to="/tournaments" className="hover:text-white transition-colors">Browse Tournaments</Link></li>
+              <li><Link to="/calendar" className="hover:text-white transition-colors">Esports Calendar</Link></li>
               <li><Link to="/tournaments?game=bgmi" className="hover:text-white transition-colors">BGMI</Link></li>
               <li><Link to="/tournaments?game=freefire" className="hover:text-white transition-colors">Free Fire</Link></li>
               <li><Link to="/leaderboard" className="hover:text-white transition-colors">Leaderboard</Link></li>
@@ -52,7 +53,7 @@ export function AppFooter() {
               <li><Link to="/about" className="hover:text-white transition-colors">About</Link></li>
               <li><Link to="/news" className="hover:text-white transition-colors">Press</Link></li>
               <li><Link to="/dashboard/help-center" className="hover:text-white transition-colors">Help Center</Link></li>
-              <li><Link to="/auth/player/login" className="hover:text-white transition-colors">Contact</Link></li>
+              <li><Link to="/contact" className="hover:text-white transition-colors">Contact</Link></li>
             </ul>
           </div>
         </div>

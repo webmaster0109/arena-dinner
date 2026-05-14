@@ -8,16 +8,20 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { NotificationProvider } from './context/NotificationContext';
 import { SiteSettingsProvider, useSiteSettings } from './context/SiteSettingsContext';
 import { BrandLockup } from './components/layout/BrandLockup';
+import { PwaInstallPrompt } from './components/pwa/PwaInstallPrompt';
+import { SeoMeta } from './components/seo/SeoMeta';
 import { Skeleton } from './components/ui/Skeleton';
 
 const LandingPage = lazy(() => import('./pages/LandingPage').then((m) => ({ default: m.LandingPage })));
 const TournamentsPage = lazy(() => import('./pages/TournamentsPage').then((m) => ({ default: m.TournamentsPage })));
+const EsportsCalendarPage = lazy(() => import('./pages/EsportsCalendarPage').then((m) => ({ default: m.EsportsCalendarPage })));
 const TournamentDetailPage = lazy(() => import('./pages/TournamentDetailPage').then((m) => ({ default: m.TournamentDetailPage })));
 const LeaderboardPage = lazy(() => import('./pages/LeaderboardPage').then((m) => ({ default: m.LeaderboardPage })));
 const LiveLeaderboardPage = lazy(() => import('./pages/LiveLeaderboardPage').then((m) => ({ default: m.LiveLeaderboardPage })));
 const AboutPage = lazy(() => import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })));
 const NewsPage = lazy(() => import('./pages/NewsPage').then((m) => ({ default: m.NewsPage })));
 const NewsDetailPage = lazy(() => import('./pages/NewsDetailPage').then((m) => ({ default: m.NewsDetailPage })));
+const ContactPage = lazy(() => import('./pages/ContactPage').then((m) => ({ default: m.ContactPage })));
 const TermsPage = lazy(() => import('./pages/TermsPage').then((m) => ({ default: m.TermsPage })));
 const PrivacyPage = lazy(() => import('./pages/PrivacyPage').then((m) => ({ default: m.PrivacyPage })));
 const FairPlayPage = lazy(() => import('./pages/FairPlayPage').then((m) => ({ default: m.FairPlayPage })));
@@ -32,6 +36,7 @@ const PlayerTeamPage = lazy(() => import('./pages/dashboard/PlayerTeamPage').the
 const SearchTeamsPage = lazy(() => import('./pages/dashboard/SearchTeamsPage').then((m) => ({ default: m.SearchTeamsPage })));
 const PlayerWalletPage = lazy(() => import('./pages/dashboard/PlayerWalletPage').then((m) => ({ default: m.PlayerWalletPage })));
 const PlayerProfilePage = lazy(() => import('./pages/dashboard/PlayerProfilePage').then((m) => ({ default: m.PlayerProfilePage })));
+const AchievementsPage = lazy(() => import('./pages/dashboard/AchievementsPage').then((m) => ({ default: m.AchievementsPage })));
 const HelpCenterPage = lazy(() => import('./pages/dashboard/HelpCenterPage').then((m) => ({ default: m.HelpCenterPage })));
 const OrgDashboard = lazy(() => import('./pages/organizer/OrgDashboard').then((m) => ({ default: m.OrgDashboard })));
 const OrgTournamentsPage = lazy(() => import('./pages/organizer/OrgTournamentsPage').then((m) => ({ default: m.OrgTournamentsPage })));
@@ -44,9 +49,12 @@ const AdminTournamentsPage = lazy(() => import('./pages/admin/AdminTournamentsPa
 const AdminOrganizersPage = lazy(() => import('./pages/admin/AdminOrganizersPage').then((m) => ({ default: m.AdminOrganizersPage })));
 const AdminUsersPage = lazy(() => import('./pages/admin/AdminUsersPage').then((m) => ({ default: m.AdminUsersPage })));
 const AdminFinancePage = lazy(() => import('./pages/admin/AdminFinancePage').then((m) => ({ default: m.AdminFinancePage })));
+const AdminPromoCodesPage = lazy(() => import('./pages/admin/AdminPromoCodesPage').then((m) => ({ default: m.AdminPromoCodesPage })));
 const AdminSettingsPage = lazy(() => import('./pages/admin/AdminSettingsPage').then((m) => ({ default: m.AdminSettingsPage })));
 const AdminNewsPage = lazy(() => import('./pages/admin/AdminNewsPage').then((m) => ({ default: m.AdminNewsPage })));
 const AdminSupportTicketsPage = lazy(() => import('./pages/admin/AdminSupportTicketsPage').then((m) => ({ default: m.AdminSupportTicketsPage })));
+const AdminPromotionalEmailsPage = lazy(() => import('./pages/admin/AdminPromotionalEmailsPage').then((m) => ({ default: m.AdminPromotionalEmailsPage })));
+const AdminNotificationsPage = lazy(() => import('./pages/admin/AdminNotificationsPage').then((m) => ({ default: m.AdminNotificationsPage })));
 const ReferralDashboard = lazy(() => import('./pages/dashboard/ReferralDashboard').then((m) => ({ default: m.ReferralDashboard })));
 const NotFoundPage = lazy(() => import('./pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })));
 const Arena3DPage = lazy(() => import('./pages/Arena3DPage').then((m) => ({ default: m.Arena3DPage })));
@@ -242,28 +250,72 @@ function MaintenanceGate({ children }: { children: React.ReactNode }) {
   return <MaintenanceScreen />;
 }
 
+function RouteSeoDefaults() {
+  const location = useLocation();
+  const pathname = location.pathname;
+
+  if (pathname.startsWith('/news')) {
+    return null;
+  }
+
+  let title = 'ArenaDinner';
+  let description = 'Discover esports tournaments, public calendars, leaderboards, news, game guides, recaps, and player stories.';
+
+  if (pathname.startsWith('/tournaments')) {
+    title = 'Esports Tournaments';
+    description = 'Browse upcoming esports tournaments with entry fees, prize pools, live standings, and registration details.';
+  } else if (pathname.startsWith('/calendar')) {
+    title = 'Esports Calendar';
+    description = 'Track upcoming esports tournaments by game, mode, date, registration deadline, entry fee, and prize pool.';
+  } else if (pathname.startsWith('/leaderboard')) {
+    title = 'Leaderboards';
+    description = 'Follow esports tournament leaderboards, team rankings, match results, and live scoring.';
+  } else if (pathname.startsWith('/news')) {
+    title = 'Esports News';
+    description = 'Read esports news, game guides, tournament recaps, winner interviews, and competitive updates.';
+  } else if (pathname.startsWith('/about')) {
+    title = 'About';
+    description = 'Learn about ArenaDinner and its esports tournament platform.';
+  } else if (pathname.startsWith('/contact')) {
+    title = 'Contact';
+    description = 'Contact the ArenaDinner esports platform support and operations team.';
+  }
+
+  return (
+    <SeoMeta
+      title={title}
+      description={description}
+      canonicalUrl={`${window.location.origin}${pathname}`}
+    />
+  );
+}
+
 function AnimatedRoutes() {
   const location = useLocation();
   return (
-    <AnimatePresence mode="wait" initial={false}>
-      <motion.div
-        key={location.pathname}
-        variants={pageVariants}
-        initial="initial"
-        animate="animate"
-        exit="exit"
-        style={{ minHeight: '100%' }}
-      >
-        <Routes location={location}>
+    <>
+      <RouteSeoDefaults />
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={location.pathname}
+          variants={pageVariants}
+          initial="initial"
+          animate="animate"
+          exit="exit"
+          style={{ minHeight: '100%' }}
+        >
+          <Routes location={location}>
           <Route path="/" element={<LandingPage />} />
           <Route path="/arena3d" element={<Arena3DPage />} />
-        <Route path="/tournaments" element={<TournamentsPage />} />
-        <Route path="/tournaments/:id" element={<TournamentDetailPage />} />
+          <Route path="/tournaments" element={<TournamentsPage />} />
+          <Route path="/calendar" element={<EsportsCalendarPage />} />
+          <Route path="/tournaments/:id" element={<TournamentDetailPage />} />
         <Route path="/leaderboard" element={<LeaderboardPage />} />
         <Route path="/live/:matchId" element={<LiveLeaderboardPage />} />
         <Route path="/about" element={<AboutPage />} />
         <Route path="/news" element={<NewsPage />} />
         <Route path="/news/:slug" element={<NewsDetailPage />} />
+        <Route path="/contact" element={<ContactPage />} />
         <Route path="/blogs" element={<NewsPage />} />
         <Route path="/blogs/:slug" element={<NewsDetailPage />} />
         <Route path="/terms" element={<TermsPage />} />
@@ -325,6 +377,11 @@ function AnimatedRoutes() {
         <Route path="/dashboard/referrals" element={
           <ProtectedRoute allowedRoles={['player', 'captain']}>
             <ReferralDashboard />
+          </ProtectedRoute>
+        } />
+        <Route path="/dashboard/achievements" element={
+          <ProtectedRoute allowedRoles={['player', 'captain']}>
+            <AchievementsPage />
           </ProtectedRoute>
         } />
         <Route path="/dashboard/tournaments" element={
@@ -424,6 +481,11 @@ function AnimatedRoutes() {
             <AdminFinancePage />
           </ProtectedRoute>
         } />
+        <Route path="/admin/promo-codes" element={
+          <ProtectedRoute allowedRoles={['admin']}>
+            <AdminPromoCodesPage />
+          </ProtectedRoute>
+        } />
         <Route path="/admin/settings" element={
           <ProtectedRoute allowedRoles={['admin']}>
             <AdminSettingsPage />
@@ -439,6 +501,16 @@ function AnimatedRoutes() {
             <AdminSupportTicketsPage />
           </ProtectedRoute>
         } />
+        <Route path="/admin/notifications" element={
+          <ProtectedRoute allowedRoles={['admin']}>
+            <AdminNotificationsPage />
+          </ProtectedRoute>
+        } />
+        <Route path="/admin/promotional-emails" element={
+          <ProtectedRoute allowedRoles={['admin']}>
+            <AdminPromotionalEmailsPage />
+          </ProtectedRoute>
+        } />
         <Route path="/admin/*" element={
           <ProtectedRoute allowedRoles={['admin']}>
             <Navigate to="/admin" replace />
@@ -446,9 +518,10 @@ function AnimatedRoutes() {
         } />
 
           <Route path="*" element={<NotFoundPage />} />
-        </Routes>
-      </motion.div>
-    </AnimatePresence>
+          </Routes>
+        </motion.div>
+      </AnimatePresence>
+    </>
   );
 }
 
@@ -469,6 +542,7 @@ function AppInner() {
       {!loaded && <AppLoader onDone={() => setLoaded(true)} />}
       <div style={{ opacity: loaded ? 1 : 0, transition: 'opacity 0.4s ease' }}>
         <AppRoutes />
+        <PwaInstallPrompt />
       </div>
     </>
   );

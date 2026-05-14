@@ -116,6 +116,12 @@ RATE_LIMIT_RULES: dict[str, RateLimitRule] = {
         refill_seconds=86400,
         error_detail="Daily support ticket limit reached. Please try again tomorrow.",
     ),
+    "contact_us_submit": RateLimitRule(
+        scope="rate:contact:ip",
+        capacity=6,
+        refill_seconds=3600,
+        error_detail="Too many contact requests from this network. Please try again later.",
+    ),
 }
 
 
@@ -163,11 +169,31 @@ def hit_rate_limit(
         retry_after = int(raw[2] or 0)
         return allowed, max(0, retry_after)
     except Exception as exc:  # noqa: BLE001
+        if getattr(settings, "RATE_LIMIT_FAIL_CLOSED", True):
+            retry_after = max(
+                1,
+                int(getattr(settings, "RATE_LIMIT_BACKEND_FAILURE_RETRY_AFTER_SECONDS", 60) or 60),
+            )
+            logger.error("rate-limit backend unavailable; blocking request (%s): %s", rule_name, exc)
+            return False, -retry_after
         logger.warning("rate-limit backend unavailable; allowing request (%s): %s", rule_name, exc)
         return True, 0
 
 
 def reject_response_for_rule(rule_name: str, retry_after: int) -> Response:
+    if int(retry_after or 0) < 0:
+        retry_after = abs(int(retry_after))
+        payload = {
+            "detail": "Traffic controls are temporarily unavailable. Please try again shortly.",
+            "code": "rate_limit_backend_unavailable",
+            "retry_after_seconds": retry_after,
+        }
+        return Response(
+            payload,
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            headers={"Retry-After": str(max(1, retry_after))},
+        )
+
     rule = RATE_LIMIT_RULES[rule_name]
     payload = {
         "detail": rule.error_detail,

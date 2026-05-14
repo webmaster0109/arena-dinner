@@ -24,15 +24,21 @@ class PublicNewsListView(APIView):
         limit_raw = request.query_params.get("limit", "20")
         search = str(request.query_params.get("q", "")).strip()
         category = str(request.query_params.get("category", "")).strip()
+        content_type = str(request.query_params.get("content_type", "")).strip()
+        tag = str(request.query_params.get("tag", "")).strip().lower()
 
         try:
             limit = max(1, min(int(limit_raw), 100))
         except ValueError:
             limit = 20
 
-        queryset = NewsPost.objects.filter(is_published=True)
+        queryset = NewsPost.objects.filter(is_published=True).select_related("author")
         if category and category != "all":
             queryset = queryset.filter(category=category)
+        if content_type and content_type != "all":
+            queryset = queryset.filter(content_type=content_type)
+        if tag:
+            queryset = queryset.filter(tags__contains=[tag])
         if search:
             queryset = queryset.filter(
                 Q(title__icontains=search)
@@ -49,10 +55,28 @@ class PublicNewsDetailView(APIView):
     permission_classes = [permissions.AllowAny]
 
     def get(self, _request, slug):
-        post = NewsPost.objects.filter(slug=slug, is_published=True).first()
+        post = NewsPost.objects.select_related("author").filter(slug=slug, is_published=True).first()
         if post is None:
             return Response({"detail": "News post not found."}, status=status.HTTP_404_NOT_FOUND)
         return Response(NewsPostSerializer(post).data)
+
+
+class PublicNewsTaxonomyView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def get(self, _request):
+        return Response(
+            {
+                "categories": [
+                    {"value": value, "label": label}
+                    for value, label in NewsPost.Category.choices
+                ],
+                "content_types": [
+                    {"value": value, "label": label}
+                    for value, label in NewsPost.ContentType.choices
+                ],
+            }
+        )
 
 
 class AdminNewsListCreateView(APIView):
@@ -61,9 +85,12 @@ class AdminNewsListCreateView(APIView):
     def get(self, request):
         search = str(request.query_params.get("q", "")).strip()
         category = str(request.query_params.get("category", "")).strip()
-        queryset = NewsPost.objects.all()
+        content_type = str(request.query_params.get("content_type", "")).strip()
+        queryset = NewsPost.objects.select_related("author").all()
         if category and category != "all":
             queryset = queryset.filter(category=category)
+        if content_type and content_type != "all":
+            queryset = queryset.filter(content_type=content_type)
         if search:
             queryset = queryset.filter(
                 Q(title__icontains=search)

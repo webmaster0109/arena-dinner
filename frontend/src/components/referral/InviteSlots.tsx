@@ -1,4 +1,4 @@
-import { Check, Clock, UserPlus } from 'lucide-react';
+import { Check, Clock, UserPlus, X } from 'lucide-react';
 import type { Referral } from '../../types/database';
 
 interface InviteSlotsProps {
@@ -28,6 +28,7 @@ export function InviteSlots({ referrals, maxSlots = 10 }: InviteSlotsProps) {
         }
 
         const isConfirmed = ref.status === 'confirmed' || ref.status === 'rewarded';
+        const isInvalid = ref.status === 'invalid';
         return (
           <div
             key={ref.id}
@@ -36,7 +37,9 @@ export function InviteSlots({ referrals, maxSlots = 10 }: InviteSlotsProps) {
               relative group cursor-default
               ${isConfirmed
                 ? 'bg-success-500/15 border border-success-500/30 text-success-400'
-                : 'bg-gold-500/10 border border-gold-500/20 text-gold-400'
+                : isInvalid
+                  ? 'bg-danger-500/15 border border-danger-500/30 text-danger-400'
+                  : 'bg-gold-500/10 border border-gold-500/20 text-gold-400'
               }
             `}
             title={`${ref.referee?.username ?? 'Player'} — ${ref.status}`}
@@ -44,9 +47,9 @@ export function InviteSlots({ referrals, maxSlots = 10 }: InviteSlotsProps) {
             {ref.referee?.username?.[0]?.toUpperCase() ?? '?'}
             <span className={`
               absolute -bottom-1 -right-1 w-4 h-4 rounded-full flex items-center justify-center
-              ${isConfirmed ? 'bg-success-500' : 'bg-gold-500'}
+              ${isConfirmed ? 'bg-success-500' : isInvalid ? 'bg-danger-500' : 'bg-gold-500'}
             `}>
-              {isConfirmed ? <Check size={8} className="text-white" /> : <Clock size={8} className="text-arena-bg" />}
+              {isConfirmed ? <Check size={8} className="text-white" /> : isInvalid ? <X size={8} className="text-white" /> : <Clock size={8} className="text-arena-bg" />}
             </span>
 
             <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 bg-arena-surface border border-arena-border rounded-lg text-xs text-slate-300 whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none z-10">

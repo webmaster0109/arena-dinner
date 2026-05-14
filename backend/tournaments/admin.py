@@ -10,20 +10,31 @@ from .models import (
     PrizeDistribution,
     PrizeDistributionEntry,
     Registration,
+    RoomCodeEmailDelivery,
+    RoomCodeEmailDispatch,
     ScoreEvent,
     Team,
     TeamJoinInvitation,
     TeamJoinRequest,
     TeamMember,
+    TournamentBrandingKit,
+    TournamentSponsorImpression,
+    TournamentSponsorSlot,
     Tenant,
     Tournament,
+    TournamentTemplate,
     Transaction,
+    WinnerEmailDeliveryLog,
     WithdrawalAuditLog,
     WithdrawalRequest,
 )
 
 admin.site.register(Tenant)
 admin.site.register(Tournament)
+admin.site.register(TournamentTemplate)
+admin.site.register(TournamentBrandingKit)
+admin.site.register(TournamentSponsorSlot)
+admin.site.register(TournamentSponsorImpression)
 admin.site.register(Team)
 admin.site.register(TeamMember)
 admin.site.register(TeamJoinInvitation)
@@ -41,3 +52,6 @@ admin.site.register(PrizeDistributionEntry)
 admin.site.register(WithdrawalRequest)
 admin.site.register(WithdrawalAuditLog)
 admin.site.register(EmailEventLog)
+admin.site.register(WinnerEmailDeliveryLog)
+admin.site.register(RoomCodeEmailDispatch)
+admin.site.register(RoomCodeEmailDelivery)

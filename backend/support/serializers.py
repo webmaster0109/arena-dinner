@@ -4,6 +4,7 @@ from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import urlparse
+import re
 
 from django.db import transaction
 from django.utils import timezone
@@ -11,7 +12,7 @@ from rest_framework import serializers
 
 from accounts.models import User
 
-from .models import SupportTicket, TicketAttachment, TicketMessage, TicketStatusEvent
+from .models import ContactSubmission, SupportTicket, TicketAttachment, TicketMessage, TicketStatusEvent
 
 
 CATEGORY_DETAILS_REQUIREMENTS = {
@@ -196,6 +197,57 @@ class SupportTicketDetailSerializer(SupportTicketListSerializer):
             "last_player_reply_at",
             "last_agent_reply_at",
         ]
+
+
+PHONE_PATTERN = re.compile(r"^[+]?[0-9][0-9\s\-()]{6,19}$")
+
+
+class ContactSubmissionCreateSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ContactSubmission
+        fields = [
+            "name",
+            "email",
+            "phone_number",
+            "subject",
+            "message",
+        ]
+
+    def validate_name(self, value: str):
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise serializers.ValidationError("Name must be at least 2 characters.")
+        return cleaned
+
+    def validate_phone_number(self, value: str | None):
+        cleaned = str(value or "").strip()
+        if not cleaned:
+            return None
+        if not PHONE_PATTERN.match(cleaned):
+            raise serializers.ValidationError("Enter a valid phone number.")
+        return cleaned
+
+    def validate_subject(self, value: str):
+        cleaned = value.strip()
+        if len(cleaned) < 5:
+            raise serializers.ValidationError("Subject must be at least 5 characters.")
+        return cleaned
+
+    def validate_message(self, value: str):
+        cleaned = value.strip()
+        if len(cleaned) < 20:
+            raise serializers.ValidationError("Message must be at least 20 characters.")
+        return cleaned
+
+    def create(self, validated_data):
+        request = self.context.get("request")
+        metadata = validated_data.pop("metadata", {}) or {}
+        return ContactSubmission.objects.create(
+            **validated_data,
+            source_ip=self.context.get("source_ip"),
+            user_agent=(request.META.get("HTTP_USER_AGENT", "")[:300] if request else ""),
+            metadata=metadata,
+        )
 
 
 class SupportTicketCreateSerializer(serializers.Serializer):

@@ -17,7 +17,7 @@ from reportlab.pdfgen import canvas
 
 from config.email_events import send_payment_invoice_email
 from dashboards.models import PlatformSetting
-from tournaments.models import PaymentInvoice, Transaction
+from tournaments.models import PaymentInvoice, Transaction, WithdrawalRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +72,16 @@ def calculate_payment_pricing(base_amount: int, fee_percent: Decimal | None = No
 
 def _format_currency(value: int) -> str:
     return f"INR {int(value):,}"
+
+
+def _format_paise_currency(value: int) -> str:
+    return f"INR {Decimal(int(value or 0)) / Decimal('100'):,.2f}"
+
+
+def _format_invoice_currency(invoice: PaymentInvoice, value: int) -> str:
+    if invoice.transaction.type == Transaction.Type.DEPOSIT:
+        return _format_currency(value)
+    return _format_paise_currency(value)
 
 
 def _invoice_number_for(tx: Transaction) -> str:
@@ -214,13 +224,13 @@ def _render_invoice_pdf(invoice: PaymentInvoice) -> bytes:
     pdf.setFillColor(colors.HexColor("#0F172A"))
     pdf.drawString(left + 12, table_top - 56, description)
     if show_fee_breakdown:
-        pdf.drawString(left + 310, table_top - 56, _format_currency(invoice.base_amount))
-        pdf.drawString(left + 390, table_top - 56, _format_currency(invoice.fee_amount))
+        pdf.drawString(left + 310, table_top - 56, _format_invoice_currency(invoice, invoice.base_amount))
+        pdf.drawString(left + 390, table_top - 56, _format_invoice_currency(invoice, invoice.fee_amount))
         pdf.setFont("Helvetica-Bold", 10)
-        pdf.drawRightString(right - 12, table_top - 56, _format_currency(invoice.total_amount))
+        pdf.drawRightString(right - 12, table_top - 56, _format_invoice_currency(invoice, invoice.total_amount))
     else:
         pdf.setFont("Helvetica-Bold", 10)
-        pdf.drawRightString(right - 12, table_top - 56, _format_currency(invoice.total_amount))
+        pdf.drawRightString(right - 12, table_top - 56, _format_invoice_currency(invoice, invoice.total_amount))
 
     summary_top = table_top - 120
     summary_left = left + 300
@@ -244,12 +254,12 @@ def _render_invoice_pdf(invoice: PaymentInvoice) -> bytes:
 
     pdf.setFont("Helvetica", 10)
     pdf.setFillColor(colors.HexColor("#1E293B"))
-    pdf.drawRightString(summary_left + summary_w - 12, summary_top - 18, _format_currency(invoice.base_amount))
+    pdf.drawRightString(summary_left + summary_w - 12, summary_top - 18, _format_invoice_currency(invoice, invoice.base_amount))
     if show_fee_breakdown:
-        pdf.drawRightString(summary_left + summary_w - 12, summary_top - 44, _format_currency(invoice.fee_amount))
+        pdf.drawRightString(summary_left + summary_w - 12, summary_top - 44, _format_invoice_currency(invoice, invoice.fee_amount))
     pdf.setFont("Helvetica-Bold", 11)
     pdf.setFillColor(colors.HexColor("#0F766E"))
-    pdf.drawRightString(summary_left + summary_w - 12, total_y, _format_currency(invoice.total_amount))
+    pdf.drawRightString(summary_left + summary_w - 12, total_y, _format_invoice_currency(invoice, invoice.total_amount))
 
     # Payment metadata
     meta_top = summary_top - 110
@@ -284,9 +294,158 @@ def _render_invoice_pdf(invoice: PaymentInvoice) -> bytes:
     return stream.getvalue()
 
 
+def render_payment_invoice_pdf(invoice: PaymentInvoice) -> bytes:
+    return _render_invoice_pdf(invoice)
+
+
+def render_wallet_statement_pdf(*, user, transactions, date_from=None, date_to=None) -> bytes:
+    setting = PlatformSetting.singleton()
+    brand_name = setting.website_name or "ArenaDinner"
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream, pagesize=A4)
+    width, height = A4
+    margin = 34
+    y = height - 48
+
+    pdf.setFillColor(colors.HexColor("#0A1023"))
+    pdf.rect(0, height - 96, width, 96, stroke=0, fill=1)
+    pdf.setFillColor(colors.white)
+    pdf.setFont("Helvetica-Bold", 20)
+    pdf.drawString(margin, height - 42, "WALLET STATEMENT")
+    pdf.setFont("Helvetica", 10)
+    pdf.setFillColor(colors.HexColor("#CBD5E1"))
+    pdf.drawString(margin, height - 62, brand_name)
+    period = "All available transactions"
+    if date_from or date_to:
+        period = f"{date_from or 'start'} to {date_to or 'today'}"
+    pdf.drawString(margin, height - 78, period)
+
+    y = height - 128
+    pdf.setFillColor(colors.HexColor("#0F172A"))
+    pdf.roundRect(margin, y - 56, width - margin * 2, 52, 8, stroke=0, fill=1)
+    pdf.setFillColor(colors.HexColor("#38BDF8"))
+    pdf.setFont("Helvetica-Bold", 9)
+    pdf.drawString(margin + 12, y - 22, "ACCOUNT")
+    pdf.drawString(margin + 260, y - 22, "EMAIL")
+    pdf.setFillColor(colors.white)
+    pdf.setFont("Helvetica", 10)
+    pdf.drawString(margin + 12, y - 40, user.display_name or user.username)
+    pdf.drawString(margin + 260, y - 40, user.email or "-")
+
+    y -= 92
+    headers = [("DATE", 0), ("TYPE", 92), ("STATUS", 204), ("REFERENCE", 276), ("AMOUNT", 470)]
+    row_h = 25
+
+    def draw_header(current_y):
+        pdf.setFillColor(colors.HexColor("#111827"))
+        pdf.rect(margin, current_y - row_h, width - margin * 2, row_h, stroke=0, fill=1)
+        pdf.setFont("Helvetica-Bold", 8)
+        pdf.setFillColor(colors.white)
+        for label, offset in headers:
+            if label == "AMOUNT":
+                pdf.drawRightString(width - margin - 8, current_y - 16, label)
+            else:
+                pdf.drawString(margin + 8 + offset, current_y - 16, label)
+        return current_y - row_h
+
+    y = draw_header(y)
+    pdf.setFont("Helvetica", 8)
+    for tx in transactions:
+        if y < 72:
+            pdf.showPage()
+            y = height - 48
+            y = draw_header(y)
+            pdf.setFont("Helvetica", 8)
+        pdf.setFillColor(colors.white)
+        pdf.rect(margin, y - row_h, width - margin * 2, row_h, stroke=0, fill=1)
+        pdf.setStrokeColor(colors.HexColor("#E2E8F0"))
+        pdf.rect(margin, y - row_h, width - margin * 2, row_h, stroke=1, fill=0)
+        pdf.setFillColor(colors.HexColor("#0F172A"))
+        pdf.drawString(margin + 8, y - 16, timezone.localtime(tx.created_at).strftime("%d %b %Y"))
+        pdf.drawString(margin + 100, y - 16, tx.get_type_display()[:18])
+        pdf.drawString(margin + 212, y - 16, tx.status.upper())
+        pdf.drawString(margin + 284, y - 16, (tx.external_reference or str(tx.id))[:24])
+        pdf.drawRightString(width - margin - 8, y - 16, _format_paise_currency(tx.amount))
+        y -= row_h
+
+    pdf.setFont("Helvetica-Oblique", 8)
+    pdf.setFillColor(colors.HexColor("#64748B"))
+    pdf.drawCentredString(width / 2, 36, "Generated from platform ledger records.")
+    pdf.showPage()
+    pdf.save()
+    return stream.getvalue()
+
+
+def render_payout_receipt_pdf(withdrawal: WithdrawalRequest) -> bytes:
+    setting = PlatformSetting.singleton()
+    brand_name = setting.website_name or "ArenaDinner"
+    user = withdrawal.user
+    metadata = dict(withdrawal.metadata or {})
+    destination = metadata.get("payout_destination") or {}
+
+    stream = BytesIO()
+    pdf = canvas.Canvas(stream, pagesize=A4)
+    width, height = A4
+    margin = 42
+
+    pdf.setFillColor(colors.HexColor("#F7FAFF"))
+    pdf.rect(0, 0, width, height, stroke=0, fill=1)
+    pdf.setFillColor(colors.HexColor("#0A1023"))
+    pdf.rect(0, height - 132, width, 132, stroke=0, fill=1)
+    pdf.setFillColor(colors.white)
+    pdf.setFont("Helvetica-Bold", 22)
+    pdf.drawString(margin, height - 56, "PAYOUT RECEIPT")
+    pdf.setFont("Helvetica", 11)
+    pdf.setFillColor(colors.HexColor("#CBD5E1"))
+    pdf.drawString(margin, height - 78, brand_name)
+    pdf.drawString(margin, height - 96, f"Receipt ID: WDR-{str(withdrawal.id).replace('-', '')[:12].upper()}")
+
+    y = height - 174
+    pdf.setFillColor(colors.white)
+    pdf.roundRect(margin, y - 190, width - margin * 2, 190, 10, stroke=0, fill=1)
+    pdf.setStrokeColor(colors.HexColor("#CBD5E1"))
+    pdf.roundRect(margin, y - 190, width - margin * 2, 190, 10, stroke=1, fill=0)
+
+    rows = [
+        ("Player", user.display_name or user.username),
+        ("Email", user.email or "-"),
+        ("Amount", _format_paise_currency(withdrawal.amount)),
+        ("Status", withdrawal.status.upper()),
+        ("Requested At", timezone.localtime(withdrawal.requested_at).strftime("%d %b %Y, %I:%M %p")),
+        (
+            "Processed At",
+            timezone.localtime(withdrawal.processed_at).strftime("%d %b %Y, %I:%M %p")
+            if withdrawal.processed_at
+            else "-",
+        ),
+        ("Payout Reference", withdrawal.payout_reference or "-"),
+        ("Destination", destination.get("upi_id_masked") or destination.get("bank_account_number_masked") or "-"),
+    ]
+
+    row_y = y - 28
+    for label, value in rows:
+        pdf.setFillColor(colors.HexColor("#64748B"))
+        pdf.setFont("Helvetica-Bold", 9)
+        pdf.drawString(margin + 18, row_y, label.upper())
+        pdf.setFillColor(colors.HexColor("#0F172A"))
+        pdf.setFont("Helvetica", 10)
+        pdf.drawString(margin + 180, row_y, str(value)[:60])
+        row_y -= 22
+
+    pdf.setFillColor(colors.HexColor("#334155"))
+    pdf.setFont("Helvetica-Oblique", 9)
+    pdf.drawCentredString(width / 2, 54, "Keep this payout receipt for your records and support requests.")
+    pdf.showPage()
+    pdf.save()
+    return stream.getvalue()
+
+
 def _invoice_defaults(tx: Transaction) -> dict:
     metadata = dict(tx.metadata or {})
-    default_pricing = calculate_payment_pricing(int(tx.amount), payment_fee_percent())
+    default_base_amount = int(tx.amount or 0)
+    if tx.type == Transaction.Type.DEPOSIT:
+        default_base_amount = int(Decimal(default_base_amount) / Decimal("100"))
+    default_pricing = calculate_payment_pricing(default_base_amount, payment_fee_percent())
     base_amount = int(metadata.get("base_amount") or default_pricing.base_amount)
     fee_amount = int(metadata.get("fee_amount") or default_pricing.fee_amount)
     total_amount = int(metadata.get("total_amount") or (base_amount + fee_amount))
@@ -370,7 +529,7 @@ def generate_and_send_invoice_for_transaction(transaction_id: str) -> PaymentInv
     if invoice.email_status == PaymentInvoice.EmailStatus.SENT and invoice.emailed_at is not None:
         return invoice
 
-    pdf_bytes = _render_invoice_pdf(invoice)
+    pdf_bytes = render_payment_invoice_pdf(invoice)
     digest = hashlib.sha256(pdf_bytes).hexdigest()
     filename = f"{invoice.invoice_number}.pdf"
 

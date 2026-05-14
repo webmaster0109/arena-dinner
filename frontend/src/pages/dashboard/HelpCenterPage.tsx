@@ -23,7 +23,6 @@ import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
 import {
   ApiError,
-  getStoredAccessToken,
   supportApi,
   type SupportAttachmentUploadResponse,
   type SupportTicketCategory,
@@ -218,12 +217,9 @@ export function HelpCenterPage() {
   }, [loadTicketDetail, selectedTicketId]);
 
   useEffect(() => {
-    const token = getStoredAccessToken();
-    if (!token) return;
-
     const apiBase = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? 'http://localhost:8000/api').replace(/\/$/, '');
     const wsBase = apiBase.replace(/^http/, 'ws').replace(/\/api$/, '');
-    const socketUrl = `${wsBase}/ws/support/tickets/?token=${encodeURIComponent(token)}`;
+    const socketUrl = `${wsBase}/ws/support/tickets/`;
 
     const socket = new WebSocket(socketUrl);
     socketRef.current = socket;

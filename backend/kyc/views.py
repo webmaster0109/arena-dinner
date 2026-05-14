@@ -11,6 +11,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from config.rate_limits import hit_rate_limit, reject_response_for_rule
+from accounts.security import get_client_ip
 from payments.services import (
     CashfreeVerificationError,
     get_cashfree_phone_otp_service,
@@ -31,10 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 def _get_client_ip(request: Request) -> str | None:
-    xff = request.META.get("HTTP_X_FORWARDED_FOR")
-    if xff:
-        return xff.split(",")[0].strip()
-    return request.META.get("REMOTE_ADDR")
+    return get_client_ip(request) or None
 
 
 def _log_transition(kyc: KYCProfile, *, from_status: str | None, to_status: str, actor=None, note: str | None = None, ip: str | None = None):

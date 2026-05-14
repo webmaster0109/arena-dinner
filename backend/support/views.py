@@ -19,9 +19,11 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import User
+from accounts.security import get_client_ip
 
-from .models import SupportTicket
+from .models import ContactSubmission, SupportTicket
 from .serializers import (
+    ContactSubmissionCreateSerializer,
     SupportTicketCreateSerializer,
     SupportTicketDetailSerializer,
     SupportTicketListSerializer,
@@ -29,7 +31,12 @@ from .serializers import (
     TicketMessageCreateSerializer,
     TicketReopenSerializer,
 )
-from .services import on_ticket_created, on_ticket_updated
+from .services import (
+    on_ticket_created,
+    on_ticket_updated,
+    process_contact_submission_delivery,
+    queue_contact_submission_delivery,
+)
 
 ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024
 ALLOWED_ATTACHMENT_TYPES = {"image/jpeg", "image/png", "application/pdf"}
@@ -155,6 +162,41 @@ class SupportTicketListCreateView(APIView):
         ticket = serializer.save()
         on_ticket_created(ticket)
         return Response(SupportTicketDetailSerializer(ticket).data, status=status.HTTP_201_CREATED)
+
+
+class ContactSubmissionCreateView(APIView):
+    permission_classes = [permissions.AllowAny]
+
+    def post(self, request):
+        source_ip = get_client_ip(request) or "unknown"
+        allowed, retry_after = hit_rate_limit("contact_us_submit", source_ip)
+        if not allowed:
+            return reject_response_for_rule("contact_us_submit", retry_after)
+
+        serializer = ContactSubmissionCreateSerializer(
+            data=request.data,
+            context={"request": request, "source_ip": source_ip},
+        )
+        serializer.is_valid(raise_exception=True)
+        submission = serializer.save()
+
+        delivered = process_contact_submission_delivery(submission)
+        if not delivered:
+            queue_contact_submission_delivery(submission)
+
+        response_status = status.HTTP_201_CREATED if delivered else status.HTTP_202_ACCEPTED
+        return Response(
+            {
+                "detail": (
+                    "Thanks for contacting us. Your message has been delivered to our team."
+                    if delivered
+                    else "Thanks for contacting us. Your message is queued for delivery and being retried."
+                ),
+                "submission_id": str(submission.id),
+                "delivery_status": ContactSubmission.DeliveryStatus.SENT if delivered else ContactSubmission.DeliveryStatus.PENDING,
+            },
+            status=response_status,
+        )
 
 
 class SupportTicketDetailView(APIView):

@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import Referral, ReferralCode, SeasonPassTier
+from .models import Referral, ReferralCode, SeasonPassClaim, SeasonPassTier
 
 
 class ReferralCodeSerializer(serializers.ModelSerializer):
@@ -16,6 +16,7 @@ class ReferralSerializer(serializers.ModelSerializer):
     referee_id = serializers.UUIDField(read_only=True)
     referral_code_id = serializers.UUIDField(read_only=True)
     referee = serializers.SerializerMethodField()
+    milestone_claim_id = serializers.UUIDField(source="milestone_claim.id", read_only=True, allow_null=True)
 
     class Meta:
         model = Referral
@@ -29,6 +30,8 @@ class ReferralSerializer(serializers.ModelSerializer):
             "created_at",
             "confirmed_at",
             "rewarded_at",
+            "invalid_reason",
+            "milestone_claim_id",
             "referee",
         ]
 
@@ -36,6 +39,7 @@ class ReferralSerializer(serializers.ModelSerializer):
         return {
             "username": obj.referee.username,
             "avatar_url": obj.referee.avatar_url,
+            "full_name": obj.referee.full_name,
         }
 
 
@@ -54,5 +58,19 @@ class SeasonPassTierSerializer(serializers.ModelSerializer):
         ]
 
 
-class ClaimTierSerializer(serializers.Serializer):
-    tier_id = serializers.UUIDField()
+class SeasonPassClaimSerializer(serializers.ModelSerializer):
+    tier = SeasonPassTierSerializer(read_only=True)
+
+    class Meta:
+        model = SeasonPassClaim
+        fields = [
+            "id",
+            "tier",
+            "reward_amount",
+            "status",
+            "cycle_index",
+            "required_invites",
+            "invites_count",
+            "metadata",
+            "claimed_at",
+        ]

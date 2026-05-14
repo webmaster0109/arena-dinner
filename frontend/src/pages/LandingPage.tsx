@@ -5,8 +5,9 @@ import { Star } from 'lucide-react';
 import { BrandLockup } from '../components/layout/BrandLockup';
 import { PageShell } from '../components/layout/PageShell';
 import { useSiteSettings } from '../context/SiteSettingsContext';
-import { newsApi, tournamentsApi } from '../lib/api';
-import { cardReveal, cardStagger, fadeIn, slideUp } from '../lib/motion';
+import { useAuth } from '../context/AuthContext';
+import { dashboardsApi, newsApi, tournamentsApi } from '../lib/api';
+import { cardReveal, cardStagger, slideUp } from '../lib/motion';
 import type { NewsPost } from '../lib/api';
 import type { TeamSize, Tournament } from '../types/database';
 import './landing-reference.css';
@@ -25,29 +26,24 @@ interface FeaturedTournamentCard {
   slotsPercent: number;
   slotsWarn: boolean;
   entryLabel: string;
+  isRegistered: boolean;
   badgeLeft: string;
   badgeLeftTone: 'live' | 'lime' | 'neutral';
   badgeRight: string;
 }
 
-const TICKER_ITEMS = [
-  { text: 'BGMI MASTERS - LIVE NOW', prize: '₹ 5,00,000', marker: true },
-  { text: 'FREE FIRE INDIA CUP - OPENS 09:00 IST', prize: '₹ 2,50,000', marker: false },
-  { text: 'VALORANT CLUTCH NIGHTS - 128 / 128 TEAMS', prize: '', marker: false },
-  { text: 'LAST WINNER - GODSXREBORN', prize: '₹ 1,20,000', marker: true },
-  { text: 'BGMI DAILY GRIND - ENTRY ₹ 50 - EVERY 2 HOURS', prize: '', marker: false },
-  { text: 'NEW: CALL OF DUTY MOBILE BRAWL SERIES - REGISTER NOW', prize: '', marker: false },
-];
-
 // const HERO_BG_IMAGE = 'https://images.pexels.com/photos/7915509/pexels-photo-7915509.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=1400&w=2200';
-const HERO_BG_IMAGE = 'https://i.ibb.co/c4F58Wz/pubg-mobile-playerunknowns-battlegrounds-5k-6843x3849-8280.jpg';
+// const HERO_BG_IMAGE = 'https://i.ibb.co/c4F58Wz/pubg-mobile-playerunknowns-battlegrounds-5k-6843x3849-8280.jpg';
+const HERO_BG_IMAGE = 'https://i.ibb.co/Ng9GcL9J/bgmi-4k.webp';
+const HERO_BG_VIDEO = '/videos/hero-bg.mp4';
+// const HERO_BG_IMAGE = 'https://i.ibb.co/Pv8B4dnC/bgmi-5k.jpg';
 const TOURNAMENT_BG_IMAGE = 'https://images.pexels.com/photos/34179707/pexels-photo-34179707.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=1200&w=1800';
-const GAME_BG_BGMI = 'https://i.ibb.co/8gkWhtsv/playerunknowns-battlegrounds-pubg-bgmi-2022-games-5k-3840x2160-7843.jpg';
-const GAME_BG_FF = 'https://i.ibb.co/kgCDmfN3/free-fire-max-3840x2160-12569.jpg';
-const GAME_BG_VAL = 'https://images.pexels.com/photos/7915509/pexels-photo-7915509.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=1000&w=1600';
-const GAME_BG_CS2 = 'https://images.pexels.com/photos/34179707/pexels-photo-34179707.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=1000&w=1600';
-const GAME_BG_COD = 'https://images.pexels.com/photos/7915509/pexels-photo-7915509.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=1000&w=1600';
-const FINAL_BG_IMAGE = 'https://images.pexels.com/photos/7915509/pexels-photo-7915509.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=1400&w=2200';
+// const GAME_BG_BGMI = 'https://i.ibb.co/8gkWhtsv/playerunknowns-battlegrounds-pubg-bgmi-2022-games-5k-3840x2160-7843.jpg';
+const GAME_BG_BGMI = 'https://i.ibb.co/GfXFcVT2/pubg-squad-4-K.jpg';
+const GAME_BG_FF = 'https://i.ibb.co/Fqhpz91v/free-fire-mobile.jpg';
+// const GAME_BG_COD = 'https://images.pexels.com/photos/7915509/pexels-photo-7915509.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=1000&w=1600';
+const GAME_BG_COD = 'https://i.ibb.co/mrQC5P0h/codm-mobile-4k.jpg';
+const FINAL_BG_IMAGE = '/images/index-hero.jpg';
 
 const PLAYER_REVIEWS = [
   {
@@ -165,7 +161,11 @@ function formatNewsDate(value: string | null) {
   return date.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 }
 
-function mapTournamentToCard(tournament: Tournament, index: number): FeaturedTournamentCard {
+function mapTournamentToCard(
+  tournament: Tournament,
+  index: number,
+  paidRegisteredTournamentIds: Set<string>
+): FeaturedTournamentCard {
   const totalSlots = Math.max(1, tournament.total_slots || 1);
   const filledSlots = Math.max(0, tournament.filled_slots || 0);
   const slotsPercent = Math.min(100, Math.round((filledSlots / totalSlots) * 100));
@@ -201,6 +201,7 @@ function mapTournamentToCard(tournament: Tournament, index: number): FeaturedTou
     slotsPercent,
     slotsWarn: slotsPercent >= 85,
     entryLabel: getEntryLabel(tournament.team_size, tournament.entry_fee || 0),
+    isRegistered: paidRegisteredTournamentIds.has(tournament.id),
     badgeLeft,
     badgeLeftTone,
     badgeRight,
@@ -208,8 +209,10 @@ function mapTournamentToCard(tournament: Tournament, index: number): FeaturedTou
 }
 
 export function LandingPage() {
+  const { user, profile } = useAuth();
   const { settings } = useSiteSettings();
   const [openTournaments, setOpenTournaments] = useState<Tournament[]>([]);
+  const [paidRegisteredTournamentIds, setPaidRegisteredTournamentIds] = useState<Set<string>>(new Set());
   const [tournamentsLoading, setTournamentsLoading] = useState(true);
   const [newsPosts, setNewsPosts] = useState<NewsPost[]>([]);
   const [newsLoading, setNewsLoading] = useState(true);
@@ -223,10 +226,31 @@ export function LandingPage() {
 
     const load = async () => {
       try {
-        const items = await tournamentsApi.list({ status: 'open' });
-        if (mounted) setOpenTournaments(items);
+        const canCheckPlayerRegistrations = Boolean(user && (profile?.role === 'player' || profile?.role === 'captain'));
+        const [tournamentsResult, registrationsResult] = await Promise.allSettled([
+          tournamentsApi.list({ status: 'open' }),
+          canCheckPlayerRegistrations ? dashboardsApi.playerTournaments() : Promise.resolve(null),
+        ]);
+
+        if (!mounted) return;
+
+        setOpenTournaments(tournamentsResult.status === 'fulfilled' ? tournamentsResult.value : []);
+        if (registrationsResult.status === 'fulfilled' && registrationsResult.value) {
+          setPaidRegisteredTournamentIds(
+            new Set(
+              registrationsResult.value.registered
+                .filter((entry) => entry.payment_status === 'paid' && entry.approval_status !== 'rejected')
+                .map((entry) => entry.tournament.id),
+            ),
+          );
+        } else {
+          setPaidRegisteredTournamentIds(new Set());
+        }
       } catch {
-        if (mounted) setOpenTournaments([]);
+        if (mounted) {
+          setOpenTournaments([]);
+          setPaidRegisteredTournamentIds(new Set());
+        }
       } finally {
         if (mounted) setTournamentsLoading(false);
       }
@@ -236,7 +260,7 @@ export function LandingPage() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [user, profile?.role]);
 
   useEffect(() => {
     let mounted = true;
@@ -279,8 +303,8 @@ export function LandingPage() {
   }, [openTournaments.length, newsPosts.length]);
 
   const featuredCards = useMemo(
-    () => openTournaments.slice(0, 6).map(mapTournamentToCard),
-    [openTournaments]
+    () => openTournaments.slice(0, 6).map((tournament, index) => mapTournamentToCard(tournament, index, paidRegisteredTournamentIds)),
+    [openTournaments, paidRegisteredTournamentIds]
   );
   const latestNewsPosts = useMemo(() => newsPosts.slice(0, 8), [newsPosts]);
 
@@ -311,7 +335,16 @@ export function LandingPage() {
       <div className="ad-landing">
         <header className="hero">
           <div className="hero-media" aria-hidden="true">
-            <img src={HERO_BG_IMAGE} alt="" />
+            <video
+              autoPlay
+              loop
+              muted
+              playsInline
+              preload="auto"
+              poster={HERO_BG_IMAGE}
+            >
+              <source src={HERO_BG_VIDEO} type="video/mp4" />
+            </video>
           </div>
           <div className="wrap hero-grid">
             <motion.div
@@ -322,7 +355,7 @@ export function LandingPage() {
             >
               <motion.div className="eyebrow" variants={slideUp}>
                 <span className="dot" />
-                India's #1 Tournament · Powered by {websiteName}
+                India's #1 Tournament
               </motion.div>
               <motion.h1 className="display hero-title" variants={slideUp}>
                 <div className="line"><span>Battle.</span></div>
@@ -339,79 +372,11 @@ export function LandingPage() {
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
                 </Link>
               </motion.div>
-              {/* <div className="hero-trust">
-                <div className="hero-trust-item">
-                  <div className="hero-trust-num">2.4<span className="unit">M</span></div>
-                  <div className="hero-trust-label">Players Registered</div>
-                </div>
-                <div className="hero-trust-item">
-                  <div className="hero-trust-num">₹ 4.2<span className="unit">Cr</span></div>
-                  <div className="hero-trust-label">Paid Out in 2026</div>
-                </div>
-                <div className="hero-trust-item">
-                  <div className="hero-trust-num">18<span className="unit">K</span></div>
-                  <div className="hero-trust-label">Matches / Month</div>
-                </div>
-              </div> */}
-            </motion.div>
-
-            <motion.div className="hero-visual" variants={fadeIn} initial="initial" animate="animate">
-              <div className="hero-deco-1" />
-              <div className="hero-deco-2">// ARENA · PROTOCOL · v4.2.1</div>
-              <article className="match-card">
-                <div className="match-head">
-                  <span className="tag live"><span className="pulse" />Live · Finals</span>
-                  <span className="match-meta">Match ID · 8A29F</span>
-                </div>
-                <h3 className="match-title">BGMI Summer Showdown</h3>
-                <p className="match-sub">Erangel · Squad · Best of 5 · Group A</p>
-
-                <div className="match-teams">
-                  <div className="team">
-                    <div className="team-logo a">GXR</div>
-                    <div>
-                      <div className="team-name">GodsXReborn</div>
-                      <div className="team-rank">Rank #03 · IN</div>
-                    </div>
-                  </div>
-                  <div className="score"><span className="win">3</span><span style={{ color: 'var(--ink-4)' }}>:</span>1</div>
-                  <div className="team right">
-                    <div className="team-logo b">SV</div>
-                    <div>
-                      <div className="team-name">StormVipers</div>
-                      <div className="team-rank">Rank #07 · IN</div>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="match-stats">
-                  <div className="match-stat">
-                    <div className="match-stat-label">Prize Pool</div>
-                    <div className="match-stat-val lime">₹ 5.00L</div>
-                  </div>
-                  <div className="match-stat">
-                    <div className="match-stat-label">Kill Leader</div>
-                    <div className="match-stat-val">ZED · 17</div>
-                  </div>
-                  <div className="match-stat">
-                    <div className="match-stat-label">Viewers</div>
-                    <div className="match-stat-val">48.2K</div>
-                  </div>
-                </div>
-
-                <div className="match-bar"><div className="match-bar-fill" /></div>
-                <div className="match-foot">
-                  <span className="match-time">⏱ 02:14 remaining</span>
-                  <Link to="/leaderboard" className="match-watch">
-                    Watch Stream
-                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
-                  </Link>
-                </div>
-              </article>
             </motion.div>
           </div>
         </header>
 
+        {/* OLD TICKER — commented out, do not delete
         <div className="ticker">
           <div className="ticker-track">
             {[...TICKER_ITEMS, ...TICKER_ITEMS].map((item, index) => (
@@ -420,6 +385,40 @@ export function LandingPage() {
                 {item.text}
                 {item.prize && <span className="prize">{item.prize}</span>}
                 <span className="sep">//</span>
+              </span>
+            ))}
+          </div>
+        </div>
+        */}
+
+        {/* Brand marquee — webapp name in 10 Indian languages */}
+        <div className="brand-marquee">
+          <div className="brand-marquee-track">
+            {[
+              { text: 'Uprising Esports', lang: 'English', sanskrit: false },
+              { text: 'अपराइजिंग ईस्पोर्ट्स', lang: 'Hindi', sanskrit: false },
+              { text: 'उत्थानम् क्रीडासु', lang: 'Sanskrit', sanskrit: true },
+              { text: 'আপরাইজিং ই-স্পোর্টস', lang: 'Bengali', sanskrit: false },
+              { text: 'اپ رائزنگ ای اسپورٹس', lang: 'Urdu', sanskrit: false },
+              { text: 'அப்ரைசிங் இ-ஸ்போர்ட்ஸ்', lang: 'Tamil', sanskrit: false },
+              { text: 'അപ്‌റൈസിംഗ് ഇ-സ്‌പോർട്‌സ്', lang: 'Malayalam', sanskrit: false },
+              { text: 'అప్‌రైజింగ్ ఈ-స్పోర్ట్స్', lang: 'Telugu', sanskrit: false },
+              { text: 'ಅಪ್‌ರೈಸಿಂಗ್ ಇ-ಸ್ಪೋರ್ಟ್ಸ್', lang: 'Kannada', sanskrit: false },
+            ].concat([
+              { text: 'Uprising Esports', lang: 'English', sanskrit: false },
+              { text: 'अपराइजिंग ईस्पोर्ट्स', lang: 'Hindi', sanskrit: false },
+              { text: 'उत्थानम् क्रीडासु', lang: 'Sanskrit', sanskrit: true },
+              { text: 'আপরাইজিং ই-স্পোর্টস', lang: 'Bengali', sanskrit: false },
+              { text: 'اپ رائزنگ ای اسپورٹس', lang: 'Urdu', sanskrit: false },
+              { text: 'அப்ரைசிங் இ-ஸ்போர்ட்ஸ்', lang: 'Tamil', sanskrit: false },
+              { text: 'അപ്‌റൈസിംഗ് ഇ-സ്‌പോർട്‌സ്', lang: 'Malayalam', sanskrit: false },
+              { text: 'అప్‌రైజింగ్ ఈ-స్పోర్ట్స్', lang: 'Telugu', sanskrit: false },
+              { text: 'ಅಪ್‌ರೈಸಿಂಗ್ ಇ-ಸ್ಪೋರ್ಟ್ಸ್', lang: 'Kannada', sanskrit: false },
+            ]).map((item, index) => (
+              <span className="brand-marquee-item" key={index}>
+                <span className={item.sanskrit ? 'brand-marquee-name brand-marquee-sanskrit' : 'brand-marquee-name'}>{item.text}</span>
+                <span className="brand-marquee-lang">{item.lang}</span>
+                <span className="brand-marquee-sep">◆</span>
               </span>
             ))}
           </div>
@@ -511,7 +510,7 @@ export function LandingPage() {
                       <div className="tour-foot">
                         <span className="tour-entry">Entry · <b>{card.entryLabel}</b></span>
                         <Link to={`/tournaments/${card.id}`} className="tour-arrow">
-                          Register
+                          {card.isRegistered ? 'Registered' : 'Register'}
                           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M5 12h14M13 6l6 6-6 6" /></svg>
                         </Link>
                       </div>
@@ -540,89 +539,44 @@ export function LandingPage() {
               whileInView="animate"
               viewport={{ once: true, margin: '-60px' }}
             >
-              <motion.article className="game-card bgmi large" variants={cardReveal}>
+              {/* ── BGMI ── hero card */}
+              <motion.article className="game-card bgmi" variants={cardReveal}>
                 <img className="game-media" src={GAME_BG_BGMI} alt="" loading="lazy" decoding="async" />
                 <div className="game-glyph">BGMI</div>
-                <div className="game-top">
-                  <span className="game-label">Most Popular · Rank 01</span>
-                  <span className="tag live"><span className="pulse" />Live · 3</span>
-                </div>
+                <div className="game-top" />
                 <div>
                   <div className="game-name">Battlegrounds<br />Mobile India</div>
-                  <div className="game-meta">
-                    <div><b>1,200+</b>Active Tournaments</div>
-                    <div><b><span className="lime">₹ 82L</span></b>Monthly Prizes</div>
-                    <div><b>840K</b>Active Players</div>
-                  </div>
                   <div style={{ marginTop: 24 }}>
                     <Link to="/tournaments" className="game-cta">Enter Arena <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M5 12h14M13 6l6 6-6 6" /></svg></Link>
                   </div>
                 </div>
               </motion.article>
 
+              {/* ── Free Fire */}
               <motion.article className="game-card ff" variants={cardReveal}>
                 <img className="game-media" src={GAME_BG_FF} alt="" loading="lazy" decoding="async" />
                 <div className="game-glyph">FF</div>
-                <div className="game-top"><span className="game-label">Rank 02</span></div>
+                <div className="game-top" />
                 <div>
-                  <div className="game-name">Free Fire</div>
-                  <div className="game-meta">
-                    <div><b>680</b>Active</div>
-                    <div><b><span className="lime">₹ 38L</span></b>Monthly</div>
-                  </div>
+                  <div className="game-name">Garena<br />Free Fire</div>
                   <div style={{ marginTop: 18 }}>
                     <Link to="/tournaments" className="game-cta">Enter Arena <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M5 12h14M13 6l6 6-6 6" /></svg></Link>
                   </div>
                 </div>
               </motion.article>
 
-              <motion.article className="game-card val" variants={cardReveal}>
-                <img className="game-media" src={GAME_BG_VAL} alt="" loading="lazy" decoding="async" />
-                <div className="game-glyph">VAL</div>
-                <div className="game-top"><span className="game-label">Rank 03</span></div>
-                <div>
-                  <div className="game-name">Valorant</div>
-                  <div className="game-meta">
-                    <div><b>240</b>Active</div>
-                    <div><b><span className="lime">₹ 24L</span></b>Monthly</div>
-                  </div>
-                  <div style={{ marginTop: 18 }}>
-                    <Link to="/tournaments" className="game-cta">Enter Arena <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M5 12h14M13 6l6 6-6 6" /></svg></Link>
-                  </div>
-                </div>
-              </motion.article>
-
-              <motion.article className="game-card csgo" variants={cardReveal}>
-                <img className="game-media" src={GAME_BG_CS2} alt="" loading="lazy" decoding="async" />
-                <div className="game-glyph">CS2</div>
-                <div className="game-top"><span className="game-label">Rank 04</span></div>
-                <div>
-                  <div className="game-name">Counter-<br />Strike 2</div>
-                  <div className="game-meta">
-                    <div><b>180</b>Active</div>
-                    <div><b><span className="lime">₹ 18L</span></b>Monthly</div>
-                  </div>
-                  <div style={{ marginTop: 18 }}>
-                    <Link to="/tournaments" className="game-cta">Enter Arena <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M5 12h14M13 6l6 6-6 6" /></svg></Link>
-                  </div>
-                </div>
-              </motion.article>
-
-              <motion.article className="game-card cod" variants={cardReveal}>
+              {/* ── COD Mobile */}
+              <motion.article className="game-card cod cod-coming-soon" variants={cardReveal}>
                 <img className="game-media" src={GAME_BG_COD} alt="" loading="lazy" decoding="async" />
                 <div className="game-glyph">COD</div>
+                <div className="game-coming-soon-banner">Coming Soon</div>
                 <div className="game-top">
-                  <span className="game-label">New · Rank 05</span>
-                  <span className="tag lime">Beta</span>
+                  <span className="tag" style={{ background: 'rgba(148,163,184,.12)', color: '#94a3b8', border: '1px solid rgba(148,163,184,.2)' }}>Coming Soon</span>
                 </div>
                 <div>
                   <div className="game-name">Call of Duty<br />Mobile</div>
-                  <div className="game-meta">
-                    <div><b>120</b>Active</div>
-                    <div><b><span className="lime">₹ 12L</span></b>Monthly</div>
-                  </div>
                   <div style={{ marginTop: 18 }}>
-                    <Link to="/tournaments" className="game-cta">Enter Arena <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3"><path d="M5 12h14M13 6l6 6-6 6" /></svg></Link>
+                    <span className="game-cta game-cta-disabled">Launching Soon</span>
                   </div>
                 </div>
               </motion.article>
@@ -671,6 +625,7 @@ export function LandingPage() {
           </div>
         </section>
 
+        {/* LEADERBOARD SECTION — hidden, do not delete
         <section className="section leaderboard-section" id="leaderboard">
           <div className="wrap">
             <div className="sec-head reveal">
@@ -744,6 +699,7 @@ export function LandingPage() {
             </div>
           </div>
         </section>
+        */}
 
         <section className="section reviews-section" id="reviews">
           <div className="wrap">
@@ -882,6 +838,7 @@ export function LandingPage() {
           <div className="final-media" aria-hidden="true">
             <img src={FINAL_BG_IMAGE} alt="" loading="lazy" decoding="async" />
           </div>
+          <div className="final-inner-border" aria-hidden="true" />
           <div className="wrap">
             <div className="eyebrow final-eyebrow"><span className="dot" />The Arena is Open</div>
             <h2 className="final-kicker">

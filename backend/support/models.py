@@ -111,6 +111,44 @@ class SupportTicket(models.Model):
         self.sla_breach_notified_at = None
 
 
+class ContactSubmission(models.Model):
+    class DeliveryStatus(models.TextChoices):
+        PENDING = "pending", "Pending"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    name = models.CharField(max_length=120)
+    email = models.EmailField()
+    phone_number = models.CharField(max_length=20, blank=True, null=True)
+    subject = models.CharField(max_length=180)
+    message = models.TextField(validators=[MaxLengthValidator(2000)])
+    source_ip = models.GenericIPAddressField(blank=True, null=True)
+    user_agent = models.CharField(max_length=300, blank=True, null=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    delivery_status = models.CharField(
+        max_length=16,
+        choices=DeliveryStatus.choices,
+        default=DeliveryStatus.PENDING,
+    )
+    delivery_attempts = models.PositiveSmallIntegerField(default=0)
+    sent_at = models.DateTimeField(blank=True, null=True)
+    last_attempt_at = models.DateTimeField(blank=True, null=True)
+    last_error = models.TextField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["delivery_status", "created_at"], name="contact_status_date_idx"),
+            models.Index(fields=["email", "created_at"], name="contact_email_date_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.email}:{self.subject}"
+
+
 class TicketMessage(models.Model):
     class SenderRole(models.TextChoices):
         PLAYER = "player", "Player"

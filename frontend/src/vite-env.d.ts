@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+/// <reference types="vite-plugin-pwa/client" />
 
 interface GoogleCredentialResponse {
   credential: string;
@@ -39,4 +40,41 @@ interface GoogleApi {
 
 interface Window {
   google?: GoogleApi;
+  FB: fb.FacebookStatic;
+  fbAsyncInit?: () => void;
+  __ARENA_UPDATE_SW__?: (reloadPage?: boolean) => Promise<void>;
+}
+
+declare namespace fb {
+  interface AuthResponse {
+    accessToken: string;
+    expiresIn: number;
+    signedRequest: string;
+    userID: string;
+  }
+
+  interface StatusResponse {
+    status: 'connected' | 'not_authorized' | 'unknown';
+    authResponse: AuthResponse | null;
+  }
+
+  interface LoginOptions {
+    scope?: string;
+    return_scopes?: boolean;
+    auth_type?: string;
+  }
+
+  interface InitParams {
+    appId: string;
+    cookie?: boolean;
+    xfbml?: boolean;
+    version: string;
+  }
+
+  interface FacebookStatic {
+    init(params: InitParams): void;
+    login(callback: (response: StatusResponse) => void, options?: LoginOptions): void;
+    logout(callback?: (response: StatusResponse) => void): void;
+    getLoginStatus(callback: (response: StatusResponse) => void): void;
+  }
 }

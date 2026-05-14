@@ -2,18 +2,27 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import {
   AlertTriangle,
+  Award,
   BarChart3,
   Bell,
+  CalendarDays,
   CheckCircle2,
   ChevronDown,
+  CreditCard,
+  Gamepad2,
+  HelpCircle,
   Info,
   LayoutDashboard,
   LogOut,
+  Mail,
   Menu,
   Newspaper,
   Settings,
+  ShieldCheck,
   Skull,
+  TicketPercent,
   Trophy,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -23,6 +32,7 @@ import { notificationsApi } from '../../lib/api';
 import type { Notification as AppNotification } from '../../types/database';
 import { Badge } from '../ui/Badge';
 import { Skeleton } from '../ui/Skeleton';
+import { PushNotificationControl } from '../pwa/PushNotificationControl';
 import { BrandLockup } from './BrandLockup';
 
 function getNotificationIcon(type: AppNotification['type']) {
@@ -35,6 +45,8 @@ function getNotificationIcon(type: AppNotification['type']) {
       return <Skull size={15} className="text-danger-400" />;
     case 'prize':
       return <Trophy size={15} className="text-gold-400" />;
+    case 'tournament':
+      return <Gamepad2 size={15} className="text-gold-400" />;
     default:
       return <Info size={15} className="text-cyan-400" />;
   }
@@ -141,24 +153,19 @@ export function Navbar() {
     }
   };
 
-  const getDashboardPath = () => {
-    if (!profile) return '/dashboard';
-    if (profile.role === 'admin') return '/admin';
-    if (profile.role === 'organizer') return '/org/dashboard';
-    return '/dashboard';
-  };
-
   const navLinks = [
     { label: 'About', path: '/about', icon: Info },
     { label: 'Tournaments', path: '/tournaments', icon: Trophy },
+    { label: 'Calendar', path: '/calendar', icon: CalendarDays },
     { label: 'Leaderboards', path: '/leaderboard', icon: BarChart3 },
+    { label: 'Contact', path: '/contact', icon: HelpCircle },
     { label: 'News', path: '/news', icon: Newspaper },
   ];
 
   const isActive = (path: string) => location.pathname.startsWith(path);
   const websiteName = settings.website_name || 'ArenaDinner';
-  const websiteLogo = settings.website_logo?.trim() ?? '';
-  const avatarUrl = profile?.avatar_url?.trim() ?? '';
+  const websiteLogo = typeof settings.website_logo === 'string' ? settings.website_logo.trim() : '';
+  const avatarUrl = typeof profile?.avatar_url === 'string' ? profile.avatar_url.trim() : '';
   const showAvatarImage = avatarUrl.length > 0 && !avatarLoadFailed;
 
   return (
@@ -204,7 +211,7 @@ export function Navbar() {
                   />
                 )}
 
-                <div className="relative hidden sm:block">
+                <div className="relative">
                   <button
                     type="button"
                     onClick={handleToggleNotifications}
@@ -226,7 +233,7 @@ export function Navbar() {
                   {notificationsOpen && (
                     <div
                       id="navbar-notification-menu"
-                      className="absolute right-0 top-full mt-2 w-[23rem] arena-card border border-arena-border/95 shadow-modal z-20 overflow-hidden animate-slide-in-up motion-reduce:animate-none"
+                      className="sm:absolute sm:right-0 sm:top-full sm:mt-2 sm:w-[23rem] fixed top-[60px] left-2 right-2 w-auto arena-card border border-arena-border/95 shadow-modal z-20 overflow-hidden animate-slide-in-up motion-reduce:animate-none"
                     >
                       <div className="px-4 py-3 border-b border-arena-border flex items-center justify-between gap-3">
                         <div>
@@ -241,6 +248,10 @@ export function Navbar() {
                         >
                           Mark all read
                         </button>
+                      </div>
+
+                      <div className="px-4 py-3 border-b border-arena-border/70">
+                        <PushNotificationControl />
                       </div>
 
                       <div className="max-h-80 overflow-y-auto">
@@ -348,31 +359,84 @@ export function Navbar() {
                         </div>
                       </div>
                       <div className="py-1">
-                        <Link
-                          to={getDashboardPath()}
-                          onClick={() => setProfileOpen(false)}
-                          className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
-                        >
-                          <LayoutDashboard size={16} />
-                          Dashboard
-                        </Link>
-                        <Link
-                          to="/dashboard/wallet"
-                          onClick={() => setProfileOpen(false)}
-                          className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
-                        >
-                          <Wallet size={16} />
-                          Wallet
-                        </Link>
-                        <Link
-                          to="/dashboard/profile"
-                          onClick={() => setProfileOpen(false)}
-                          className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
-                        >
-                          <Settings size={16} />
-                          Settings
-                        </Link>
-                        <div className="border-t border-arena-border mt-1 pt-1">
+                        {/* Role-based dashboard links — desktop only */}
+                        <div className="hidden md:block">
+                        {profile && (profile.role === 'player' || profile.role === 'captain') && (
+                          <>
+                            {[
+                              { label: 'Dashboard', path: '/dashboard', icon: LayoutDashboard },
+                              { label: 'My Tournaments', path: '/dashboard/tournaments', icon: Trophy },
+                              { label: 'My Team', path: '/dashboard/team', icon: Users },
+                              { label: 'Wallet', path: '/dashboard/wallet', icon: Wallet },
+                              { label: 'Achievements', path: '/dashboard/achievements', icon: Award },
+                              { label: 'Profile & Settings', path: '/dashboard/profile', icon: Settings },
+                            ].map(({ label, path, icon: Icon }) => (
+                              <Link key={path} to={path}
+                                onClick={() => setProfileOpen(false)}
+                                className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
+                              >
+                                <Icon size={15} className="text-slate-500" />
+                                {label}
+                              </Link>
+                            ))}
+                          </>
+                        )}
+
+                        {profile?.role === 'organizer' && (
+                          <>
+                            {[
+                              { label: 'Dashboard', path: '/org/dashboard', icon: LayoutDashboard },
+                              { label: 'Tournaments', path: '/org/tournaments', icon: Trophy },
+                              { label: 'Payouts', path: '/org/payouts', icon: Wallet },
+                              { label: 'Settings', path: '/org/settings', icon: Settings },
+                            ].map(({ label, path, icon: Icon }) => (
+                              <Link key={path} to={path}
+                                onClick={() => setProfileOpen(false)}
+                                className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
+                              >
+                                <Icon size={15} className="text-slate-500" />
+                                {label}
+                              </Link>
+                            ))}
+                          </>
+                        )}
+
+                        {profile?.role === 'admin' && (
+                          <>
+                            {[
+                              { label: 'Dashboard', path: '/admin', icon: LayoutDashboard },
+                              { label: 'Tournaments', path: '/admin/tournaments', icon: Trophy },
+                              { label: 'Users', path: '/admin/users', icon: Users },
+                              { label: 'Finance', path: '/admin/finance', icon: Wallet },
+                              { label: 'Notifications', path: '/admin/notifications', icon: Bell },
+                              { label: 'Promo Codes', path: '/admin/promo-codes', icon: TicketPercent },
+                              { label: 'Promo Emails', path: '/admin/promotional-emails', icon: Mail },
+                              { label: 'Settings', path: '/admin/settings', icon: Settings },
+                            ].map(({ label, path, icon: Icon }) => (
+                              <Link key={path} to={path}
+                                onClick={() => setProfileOpen(false)}
+                                className="flex items-center gap-3 px-4 py-2.5 text-sm text-slate-300 hover:text-white hover:bg-arena-hover transition-colors"
+                              >
+                                <Icon size={15} className="text-slate-500" />
+                                {label}
+                              </Link>
+                            ))}
+                          </>
+                        )}
+
+                        </div>{/* end hidden md:block */}
+                        <div className="border-t border-arena-border/60 mt-1 pt-1 hidden md:block">
+                          <button
+                            type="button"
+                            onClick={handleSignOut}
+                            className="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-danger-400 hover:bg-danger-500/10 transition-colors"
+                          >
+                            <LogOut size={16} />
+                            Sign Out
+                          </button>
+                        </div>
+                        {/* Sign Out — mobile only */}
+                        <div className="md:hidden">
                           <button
                             type="button"
                             onClick={handleSignOut}
@@ -419,33 +483,115 @@ export function Navbar() {
 
         {menuOpen && (
           <div id="mobile-nav-menu" className="md:hidden border-t border-arena-border/90 py-3 animate-slide-in-up motion-reduce:animate-none">
-            {navLinks.map((link) => {
-              const LinkIcon = link.icon;
-              return (
-                <Link
-                  key={link.path}
-                  to={link.path}
-                  onClick={() => setMenuOpen(false)}
-                  className="group flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 transition-colors group-hover:text-gold-300">
-                    <LinkIcon size={16} strokeWidth={1.9} />
-                  </span>
-                  <span>{link.label}</span>
+
+            {/* Public nav links */}
+            <div className="mb-1">
+              {navLinks.map((link) => {
+                const LinkIcon = link.icon;
+                return (
+                  <Link
+                    key={link.path}
+                    to={link.path}
+                    onClick={() => setMenuOpen(false)}
+                    className="group flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 transition-colors group-hover:text-gold-300">
+                      <LinkIcon size={16} strokeWidth={1.9} />
+                    </span>
+                    <span>{link.label}</span>
+                  </Link>
+                );
+              })}
+            </div>
+
+            {/* Authenticated: role-based dashboard links */}
+            {user && profile && (
+              <div className="border-t border-arena-border/60 pt-2 mt-1">
+                <p className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-widest text-slate-500">
+                  {profile.role === 'admin' ? 'Admin Panel' : profile.role === 'organizer' ? 'Organizer' : 'My Account'}
+                </p>
+
+                {/* Player & Captain links */}
+                {(profile.role === 'player' || profile.role === 'captain') && (
+                  <>
+                    {[
+                      { label: 'Dashboard', path: '/dashboard', icon: LayoutDashboard },
+                      { label: 'My Tournaments', path: '/dashboard/tournaments', icon: Trophy },
+                      { label: 'My Team', path: '/dashboard/team', icon: Users },
+                      { label: 'Find Teams', path: '/dashboard/search-teams', icon: Gamepad2 },
+                      { label: 'Wallet', path: '/dashboard/wallet', icon: Wallet },
+                      { label: 'Referrals', path: '/dashboard/referrals', icon: CreditCard },
+                      { label: 'Achievements', path: '/dashboard/achievements', icon: Award },
+                      { label: 'Profile & Settings', path: '/dashboard/profile', icon: Settings },
+                      { label: 'Help Center', path: '/dashboard/help-center', icon: HelpCircle },
+                    ].map(({ label, path, icon: Icon }) => (
+                      <Link key={path} to={path} onClick={() => setMenuOpen(false)}
+                        className="group flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors">
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 group-hover:text-gold-300 transition-colors"><Icon size={16} strokeWidth={1.9} /></span>
+                        <span>{label}</span>
+                      </Link>
+                    ))}
+                  </>
+                )}
+
+                {/* Organizer links */}
+                {profile.role === 'organizer' && (
+                  <>
+                    {[
+                      { label: 'Dashboard', path: '/org/dashboard', icon: LayoutDashboard },
+                      { label: 'Tournaments', path: '/org/tournaments', icon: Trophy },
+                      { label: 'Payouts', path: '/org/payouts', icon: Wallet },
+                      { label: 'Settings', path: '/org/settings', icon: Settings },
+                    ].map(({ label, path, icon: Icon }) => (
+                      <Link key={path} to={path} onClick={() => setMenuOpen(false)}
+                        className="group flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors">
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 group-hover:text-gold-300 transition-colors"><Icon size={16} strokeWidth={1.9} /></span>
+                        <span>{label}</span>
+                      </Link>
+                    ))}
+                  </>
+                )}
+
+                {/* Admin links */}
+                {profile.role === 'admin' && (
+                  <>
+                    {[
+                      { label: 'Dashboard', path: '/admin', icon: LayoutDashboard },
+                      { label: 'Tournaments', path: '/admin/tournaments', icon: Trophy },
+                      { label: 'Users', path: '/admin/users', icon: Users },
+                      { label: 'Organizers', path: '/admin/tenants', icon: ShieldCheck },
+                      { label: 'Finance', path: '/admin/finance', icon: Wallet },
+                      { label: 'Notifications', path: '/admin/notifications', icon: Bell },
+                      { label: 'Promo Codes', path: '/admin/promo-codes', icon: TicketPercent },
+                      { label: 'Promo Emails', path: '/admin/promotional-emails', icon: Mail },
+                      { label: 'News', path: '/admin/news', icon: Newspaper },
+                      { label: 'Support', path: '/admin/support', icon: HelpCircle },
+                      { label: 'Settings', path: '/admin/settings', icon: Settings },
+                    ].map(({ label, path, icon: Icon }) => (
+                      <Link key={path} to={path} onClick={() => setMenuOpen(false)}
+                        className="group flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors">
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 group-hover:text-gold-300 transition-colors"><Icon size={16} strokeWidth={1.9} /></span>
+                        <span>{label}</span>
+                      </Link>
+                    ))}
+                  </>
+                )}
+
+              </div>
+            )}
+
+            {/* Not logged in: show auth buttons */}
+            {!user && (
+              <div className="border-t border-arena-border/60 pt-3 mt-1 flex flex-col gap-2 px-1">
+                <Link to="/login" onClick={() => setMenuOpen(false)}
+                  className="flex items-center justify-center px-4 py-2.5 rounded-lg text-sm font-semibold text-white border border-arena-border hover:bg-white/[0.04] transition-colors">
+                  Sign In
                 </Link>
-              );
-            })}
-            {user && (
-              <Link
-                to={getDashboardPath()}
-                onClick={() => setMenuOpen(false)}
-                className="group flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm text-slate-300 border border-transparent hover:text-white hover:bg-white/[0.03] hover:border-white/10 transition-colors"
-              >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-slate-300 transition-colors group-hover:text-gold-300">
-                  <LayoutDashboard size={16} strokeWidth={1.9} />
-                </span>
-                <span>Dashboard</span>
-              </Link>
+                <Link to="/auth/player/register" onClick={() => setMenuOpen(false)}
+                  className="flex items-center justify-center px-4 py-2.5 rounded-lg text-sm font-bold text-arena-bg bg-gold-400 hover:bg-gold-300 transition-colors">
+                  Join Now
+                </Link>
+              </div>
             )}
           </div>
         )}

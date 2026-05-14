@@ -80,7 +80,7 @@ export function Modal({ isOpen, onClose, title, children, size = 'md', showClose
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto p-4 sm:py-8"
       onClick={onClose}
     >
       <div className="absolute inset-0 bg-black/70 backdrop-blur-sm animate-fade-in motion-reduce:animate-none" />
@@ -91,7 +91,7 @@ export function Modal({ isOpen, onClose, title, children, size = 'md', showClose
         aria-labelledby={title ? titleId : undefined}
         tabIndex={-1}
         className={`
-          relative w-full ${sizeClasses[size]}
+          relative my-auto w-full ${sizeClasses[size]} max-h-[calc(100vh-2rem)] sm:max-h-[calc(100vh-4rem)] flex flex-col
           arena-card border border-arena-border/95 rounded-2xl shadow-modal
           animate-slide-in-up motion-reduce:animate-none
         `}
@@ -114,7 +114,7 @@ export function Modal({ isOpen, onClose, title, children, size = 'md', showClose
             )}
           </div>
         )}
-        <div className="p-6">{children}</div>
+        <div className="overflow-y-auto p-6">{children}</div>
       </div>
     </div>
   );

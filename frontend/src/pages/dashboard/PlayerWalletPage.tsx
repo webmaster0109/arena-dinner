@@ -1,7 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import {} from 'react-router-dom';
 import { motion } from 'framer-motion';
-import { ArrowDownToLine, ArrowUpRight, CheckCircle, Phone, ShieldCheck, Trophy, Wallet } from 'lucide-react';
+import {
+  ArrowDownToLine,
+  ArrowUpRight,
+  CheckCircle,
+  Download,
+  FileText,
+  Phone,
+  ReceiptText,
+  ShieldCheck,
+  TicketPercent,
+  Trophy,
+  Wallet,
+} from 'lucide-react';
 import { PageShell } from '../../components/layout/PageShell';
 import { Card, CardBody, CardHeader } from '../../components/ui/Card';
 import { AccordionCard } from '../../components/ui/AccordionCard';
@@ -39,6 +50,10 @@ function getTransactionLabel(type: PlayerWalletTransaction['type']) {
       return 'Refund';
     case 'referral_bonus':
       return 'Referral Bonus';
+    case 'achievement_reward':
+      return 'Achievement Reward';
+    case 'promo_bonus':
+      return 'Promo Bonus';
     default:
       return type;
   }
@@ -46,7 +61,15 @@ function getTransactionLabel(type: PlayerWalletTransaction['type']) {
 
 function getTransactionColor(type: PlayerWalletTransaction['type']) {
   if (type === 'entry_fee' || type === 'wallet_debit' || type === 'withdrawal') return 'text-danger-400';
-  if (type === 'prize_payout' || type === 'deposit' || type === 'refund' || type === 'referral_bonus' || type === 'tournament_collection') return 'text-success-400';
+  if (
+    type === 'prize_payout'
+    || type === 'deposit'
+    || type === 'refund'
+    || type === 'referral_bonus'
+    || type === 'achievement_reward'
+    || type === 'promo_bonus'
+    || type === 'tournament_collection'
+  ) return 'text-success-400';
   return 'text-white';
 }
 
@@ -108,6 +131,7 @@ export function PlayerWalletPage() {
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<PlayerWalletData | null>(null);
   const [topupAmount, setTopupAmount] = useState('300');
+  const [topupPromoCode, setTopupPromoCode] = useState('');
   const [withdrawAmount, setWithdrawAmount] = useState('300');
   const [topupLoading, setTopupLoading] = useState(false);
   const [withdrawLoading, setWithdrawLoading] = useState(false);
@@ -124,6 +148,9 @@ export function PlayerWalletPage() {
   const [phoneSessionId, setPhoneSessionId] = useState<string | null>(null);
 
   const phoneOtpSupported = Boolean(data?.phone_otp_supported);
+  const withdrawalOtpVerificationEnabled = Boolean(data?.withdrawal_otp_verification_enabled);
+  const isPhoneOtpGateRequired =
+    !data?.kyc_enabled && withdrawalOtpVerificationEnabled && phoneOtpSupported;
   const isPhoneVerified = phoneOtpStep === 'verified' || Boolean(data?.phone_verified);
   const effectivePhoneSessionId = phoneSessionId ?? data?.phone_verification_session_id ?? null;
 
@@ -170,7 +197,10 @@ export function PlayerWalletPage() {
     setTopupLoading(true);
     let transactionId: string | null = null;
     try {
-      const order = await dashboardsApi.createWalletTopupOrder(amount);
+      const order = await dashboardsApi.createWalletTopupOrder(amount, topupPromoCode.trim());
+      if (!order.transaction_id || !order.order_id || !order.payment_session_id) {
+        throw new Error('Wallet top-up order could not be created.');
+      }
       transactionId = order.transaction_id;
 
       await openCashfreeCheckout({
@@ -204,10 +234,13 @@ export function PlayerWalletPage() {
       const invoiceText = verification.invoice_number
         ? ` Invoice ${verification.invoice_number} has been emailed.`
         : '';
+      const promoText = verification.promo
+        ? ` Promo ${verification.promo.code} applied${verification.promo.bonus_amount > 0 ? ` with ₹${verification.promo.bonus_amount} bonus` : ''}.`
+        : '';
       notify(
         'success',
         'Wallet updated',
-        `₹${order.base_amount} credited. Total paid ₹${order.total_amount}.${invoiceText}`
+        `₹${order.base_amount} credited. Total paid ₹${order.total_amount}.${promoText}${invoiceText}`
       );
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unable to complete wallet top-up';
@@ -253,7 +286,7 @@ export function PlayerWalletPage() {
     if (withdrawPaise > withdrawalLimits.max_per_request) return 'Maximum withdrawal per request is ₹10,000.';
     if (withdrawPaise > withdrawalLimits.remaining_today) return 'Amount exceeds today\'s remaining withdrawal limit.';
     if (withdrawPaise > (data?.winning_balance ?? 0)) return 'Insufficient winning balance.';
-    if (!data?.kyc_enabled && phoneOtpSupported && !isPhoneVerified) {
+    if (isPhoneOtpGateRequired && !isPhoneVerified) {
       return 'Verify your phone number with OTP before requesting withdrawal.';
     }
     // UPI is always required (it's the only option in KYC-off mode)
@@ -274,7 +307,7 @@ export function PlayerWalletPage() {
     data?.kyc_enabled,
     withdrawMethod,
     withdrawUpiId,
-    phoneOtpSupported,
+    isPhoneOtpGateRequired,
     isPhoneVerified,
     withdrawBankAccountName,
     withdrawBankAccountNumber,
@@ -296,7 +329,7 @@ export function PlayerWalletPage() {
         bank_account_name: withdrawMethod === 'bank' ? withdrawBankAccountName.trim() : undefined,
         bank_account_number: withdrawMethod === 'bank' ? withdrawBankAccountNumber.trim().replace(/\s+/g, '') : undefined,
         bank_ifsc: withdrawMethod === 'bank' ? withdrawBankIfsc.trim().toUpperCase() : undefined,
-        phone_session_id: phoneOtpSupported ? effectivePhoneSessionId ?? undefined : undefined,
+        phone_session_id: isPhoneOtpGateRequired ? effectivePhoneSessionId ?? undefined : undefined,
       });
       notify('success', 'Withdrawal requested', response.detail);
       await Promise.all([loadWallet(), refreshProfile()]);
@@ -365,6 +398,26 @@ export function PlayerWalletPage() {
         <motion.div variants={cardReveal}>
           <h1 className="font-display text-3xl font-bold text-white">Wallet</h1>
           <p className="text-slate-400 text-sm mt-1">Monitor balance, winnings, and transaction history</p>
+          <div className="mt-4 flex flex-wrap gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              icon={<Download size={15} />}
+              onClick={() => window.open(dashboardsApi.walletStatementUrl('csv'), '_blank', 'noopener,noreferrer')}
+            >
+              Statement CSV
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              icon={<FileText size={15} />}
+              onClick={() => window.open(dashboardsApi.walletStatementUrl('pdf'), '_blank', 'noopener,noreferrer')}
+            >
+              Statement PDF
+            </Button>
+          </div>
         </motion.div>
 
         {loading ? (
@@ -441,6 +494,16 @@ export function PlayerWalletPage() {
                   placeholder="500"
                 />
               </div>
+              <div className="flex-1">
+                <Input
+                  label="Promo Code"
+                  value={topupPromoCode}
+                  onChange={(event) => setTopupPromoCode(event.target.value.toUpperCase())}
+                  placeholder="FIRSTTOPUP"
+                  icon={<TicketPercent size={16} />}
+                  hint="Optional wallet top-up or first top-up promo."
+                />
+              </div>
               <Button
                 onClick={handleWalletTopup}
                 loading={topupLoading}
@@ -482,7 +545,7 @@ export function PlayerWalletPage() {
                 </span>
               ) : (
                 <span className="text-2xs uppercase tracking-wider px-2 py-0.5 rounded-full border border-slate-600 text-slate-400 bg-slate-700/30">
-                  {phoneOtpSupported ? 'Phone OTP' : 'Direct UPI'}
+                  {isPhoneOtpGateRequired ? 'Phone OTP' : 'Direct UPI'}
                 </span>
               )}
             </div>
@@ -525,7 +588,7 @@ export function PlayerWalletPage() {
             )}
 
             {/* KYC-OFF: phone OTP gate */}
-            {!data?.kyc_enabled && phoneOtpSupported && data?.phone_verification_required && !isPhoneVerified && (
+            {isPhoneOtpGateRequired && data?.phone_verification_required && !isPhoneVerified && (
               <div className="rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-4 space-y-3">
                 <div className="flex items-center gap-2">
                   <Phone size={18} className="text-cyan-400" />
@@ -585,14 +648,14 @@ export function PlayerWalletPage() {
             )}
 
             {/* Phone verified banner */}
-            {!data?.kyc_enabled && phoneOtpSupported && isPhoneVerified && (
+            {isPhoneOtpGateRequired && isPhoneVerified && (
               <div className="rounded-xl border border-success-500/30 bg-success-500/10 p-3 flex items-center gap-2">
                 <CheckCircle size={16} className="text-success-400" />
                 <p className="text-sm text-success-300">Phone number verified. You can now submit your withdrawal request below.</p>
               </div>
             )}
 
-            {!data?.kyc_enabled && !phoneOtpSupported && (
+            {!data?.kyc_enabled && withdrawalOtpVerificationEnabled && !phoneOtpSupported && (
               <div className="rounded-xl border border-warning-500/30 bg-warning-500/10 p-3">
                 <p className="text-xs text-warning-300">
                   Phone OTP verification is currently unavailable. You can still submit a UPI withdrawal request directly for admin review.
@@ -614,7 +677,7 @@ export function PlayerWalletPage() {
             )}
 
             {/* Withdrawal form — shown when gate is passed */}
-            {(data?.kyc_enabled ? data.kyc_verified : (phoneOtpSupported ? isPhoneVerified : true)) && (
+            {(data?.kyc_enabled ? data.kyc_verified : (!isPhoneOtpGateRequired || isPhoneVerified)) && (
               <>
                 <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-3">
                   <div className="flex-1">
@@ -651,7 +714,7 @@ export function PlayerWalletPage() {
                     placeholder="example@okaxis"
                     value={withdrawUpiId}
                     onChange={(event) => setWithdrawUpiId(event.target.value)}
-                    hint={data?.kyc_enabled ? 'Approved withdrawals will be sent to this UPI ID.' : 'Enter your UPI ID — admin will transfer the amount here.'}
+                    hint={data?.kyc_enabled ? 'Approved withdrawals will be sent to this UPI ID.' : 'Enter your UPI ID to process your withdrawal.'}
                   />
                 )}
 
@@ -720,6 +783,7 @@ export function PlayerWalletPage() {
                       <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Amount</th>
                       <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Status</th>
                       <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Updated</th>
+                      <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Receipt</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -745,6 +809,21 @@ export function PlayerWalletPage() {
                         </td>
                         <td className="px-5 py-3 text-right text-sm text-slate-400">
                           {formatDateTime(item.processed_at ?? item.requested_at)}
+                        </td>
+                        <td className="px-5 py-3 text-right">
+                          {item.receipt_download_url ? (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              icon={<ReceiptText size={12} />}
+                              onClick={() => window.open(dashboardsApi.withdrawalReceiptUrl(item.id), '_blank', 'noopener,noreferrer')}
+                            >
+                              PDF
+                            </Button>
+                          ) : (
+                            <span className="text-2xs text-slate-500">—</span>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -790,7 +869,28 @@ export function PlayerWalletPage() {
         <motion.div variants={cardReveal}>
         <AccordionCard
           title={<h2 className="font-display text-lg font-bold text-white">Transaction History</h2>}
-          headerRight={<span className="text-xs text-slate-500">Latest {transactions.length} records</span>}
+          headerRight={
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                icon={<Download size={12} />}
+                onClick={() => window.open(dashboardsApi.walletStatementUrl('csv'), '_blank', 'noopener,noreferrer')}
+              >
+                CSV
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                icon={<FileText size={12} />}
+                onClick={() => window.open(dashboardsApi.walletStatementUrl('pdf'), '_blank', 'noopener,noreferrer')}
+              >
+                PDF
+              </Button>
+            </div>
+          }
           bodyClassName="p-0"
         >
             {loading ? (
@@ -799,13 +899,14 @@ export function PlayerWalletPage() {
               <div className="px-5 py-8 text-sm text-slate-500">No wallet transactions yet.</div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[640px]">
+                <table className="w-full min-w-[760px]">
                   <thead>
                     <tr className="border-b border-arena-border">
                       <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Type</th>
                       <th className="text-left text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Description</th>
                       <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Amount</th>
                       <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Time</th>
+                      <th className="text-right text-2xs text-slate-500 uppercase tracking-wider px-5 py-3">Invoice</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -822,12 +923,30 @@ export function PlayerWalletPage() {
                           {transaction.tournament && (
                             <p className="text-2xs text-slate-500 mt-0.5">Tournament: {transaction.tournament.title}</p>
                           )}
+                          {transaction.invoice_number && (
+                            <p className="text-2xs text-cyan-300 mt-0.5">Invoice: {transaction.invoice_number}</p>
+                          )}
                         </td>
                         <td className={`px-5 py-3 text-right text-sm font-semibold ${getTransactionColor(transaction.type)}`}>
                           {(transaction.type === 'entry_fee' || transaction.type === 'wallet_debit' || transaction.type === 'withdrawal') ? '-' : '+'}
                           {formatCurrency(Math.abs(transaction.amount))}
                         </td>
                         <td className="px-5 py-3 text-right text-sm text-slate-400">{formatDateTime(transaction.created_at)}</td>
+                        <td className="px-5 py-3 text-right">
+                          {transaction.invoice_download_url || transaction.invoice_number ? (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              icon={<FileText size={12} />}
+                              onClick={() => window.open(dashboardsApi.transactionInvoiceUrl(transaction.id), '_blank', 'noopener,noreferrer')}
+                            >
+                              PDF
+                            </Button>
+                          ) : (
+                            <span className="text-2xs text-slate-500">—</span>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

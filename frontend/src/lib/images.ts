@@ -48,7 +48,9 @@ export function buildOptimizedImageUrl(src: string | null | undefined, options: 
   const quality = clampInt(options.quality ?? 78, 40, 95);
   const format = options.format ?? 'webp';
   const fit = options.fit ?? 'cover';
-  const cleanPath = parsed.pathname.replace(/^\/tr:[^/]+/i, '');
+  // Strip any existing transform segment (handles both /tr:... and /accountId/tr:...)
+  const pathWithoutTransform = parsed.pathname.replace(/\/tr:[^/]+/i, '');
+
   const transform = [
     `w-${width}`,
     `h-${height}`,
@@ -57,7 +59,15 @@ export function buildOptimizedImageUrl(src: string | null | undefined, options: 
     `q-${quality}`,
   ].join(',');
 
-  parsed.pathname = `/tr:${transform}${cleanPath}`;
+  // ImageKit paths are /accountId/rest-of-path — insert transform after first segment
+  const slashIndex = pathWithoutTransform.indexOf('/', 1);
+  if (slashIndex === -1) {
+    // No sub-path (unlikely) — fall back to raw src
+    return rawSrc;
+  }
+  const accountSegment = pathWithoutTransform.slice(0, slashIndex);
+  const restPath = pathWithoutTransform.slice(slashIndex);
+  parsed.pathname = `${accountSegment}/tr:${transform}${restPath}`;
   return parsed.toString();
 }
 

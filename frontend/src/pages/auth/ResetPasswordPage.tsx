@@ -14,16 +14,26 @@ export function ResetPasswordPage() {
   const [searchParams] = useSearchParams();
   const token = useMemo(() => searchParams.get('token') ?? '', [searchParams]);
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const websiteName = settings.website_name || 'ArenaDinner';
   const websiteLogo = settings.website_logo;
+  const passwordsMismatch = confirmPassword.length > 0 && password !== confirmPassword;
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!token) {
       setError('Missing or invalid reset token.');
+      return;
+    }
+    if (password.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (password !== confirmPassword) {
+      setError('Passwords do not match.');
       return;
     }
 
@@ -63,8 +73,24 @@ export function ResetPasswordPage() {
               type="password"
               placeholder="Min. 8 characters"
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (error) setError('');
+              }}
               icon={<Lock size={16} />}
+              required
+            />
+            <Input
+              label="Confirm Password"
+              type="password"
+              placeholder="Re-enter new password"
+              value={confirmPassword}
+              onChange={(e) => {
+                setConfirmPassword(e.target.value);
+                if (error) setError('');
+              }}
+              icon={<Lock size={16} />}
+              error={passwordsMismatch ? 'Passwords do not match.' : undefined}
               required
             />
 
@@ -79,7 +105,13 @@ export function ResetPasswordPage() {
               </div>
             )}
 
-            <Button type="submit" fullWidth loading={loading} size="lg">
+            <Button
+              type="submit"
+              fullWidth
+              loading={loading}
+              size="lg"
+              disabled={!token || !password || !confirmPassword || passwordsMismatch}
+            >
               Update Password
             </Button>
           </form>
