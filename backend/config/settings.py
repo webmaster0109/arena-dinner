@@ -176,44 +176,52 @@ if DB_ENGINE not in {"postgres", "postgresql"}:
         "Only PostgreSQL is supported. Set DB_ENGINE=postgres and configure DB_NAME, DB_USER, and DB_HOST."
     )
 
-DB_NAME = required_env("DB_NAME", context="PostgreSQL")
-DB_USER = required_env("DB_USER", context="PostgreSQL")
-DB_HOST = required_env("DB_HOST", context="PostgreSQL")
-DB_PORT = (os.getenv("DB_PORT") or "5432").strip() or "5432"
-DB_SSL_MODE = (os.getenv("SSL_MODE") or "require").strip() or "require"
+# if DEBUG:
+#     DATABASES = {
+#         "default": {
+#             "ENGINE": "django.db.backends.sqlite3",
+#             "NAME": BASE_DIR / "db.sqlite3",
+#         }
+#     }
+# else:
+    # DB_NAME = required_env("DB_NAME", context="PostgreSQL")
+    # DB_USER = required_env("DB_USER", context="PostgreSQL")
+    # DB_HOST = required_env("DB_HOST", context="PostgreSQL")
+    # DB_PORT = (os.getenv("DB_PORT") or "5432").strip() or "5432"
+    # DB_SSL_MODE = (os.getenv("SSL_MODE") or "require").strip() or "require"
 
 DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": DB_NAME,
-        "USER": DB_USER,
-        "PASSWORD": os.getenv("DB_PASSWORD"),
-        "HOST": DB_HOST,
-        "PORT": DB_PORT,
-        "OPTIONS": {
-            "sslmode": DB_SSL_MODE,
-        },
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.getenv("DB_NAME"),
+            "USER": os.getenv("DB_USER"),
+            "PASSWORD": os.getenv("DB_PASSWORD"),
+            "HOST": os.getenv("DB_HOST"),
+            "PORT": os.getenv("DB_PORT"),
+            # "OPTIONS": {
+            #     "sslmode": DB_SSL_MODE,
+            # },
+        }
     }
-}
 
 # Replica is optional — only activated when DB_REPLICA_HOST is set.
-if os.getenv("DB_REPLICA_HOST"):
-    DATABASES["replica"] = {
-        "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.getenv("DB_REPLICA_NAME", DB_NAME),
-        "USER": os.getenv("DB_REPLICA_USER", DB_USER),
-        "PASSWORD": os.getenv("DB_REPLICA_PASSWORD", os.getenv("DB_PASSWORD")),
-        "HOST": os.getenv("DB_REPLICA_HOST"),
-        "PORT": os.getenv("DB_REPLICA_PORT", "5432"),
-        "OPTIONS": {
-            "sslmode": DB_SSL_MODE,
-        },
-        "TEST": {
-            # Point replica at default DB during test runs — no second DB needed.
-            "MIRROR": "default",
-        },
-    }
-    DATABASE_ROUTERS = ["config.db_router.ReplicaRouter"]
+# if os.getenv("DB_REPLICA_HOST"):
+#     DATABASES["replica"] = {
+#         "ENGINE": "django.db.backends.postgresql",
+#         "NAME": os.getenv("DB_REPLICA_NAME", DB_NAME),
+#         "USER": os.getenv("DB_REPLICA_USER", DB_USER),
+#         "PASSWORD": os.getenv("DB_REPLICA_PASSWORD", os.getenv("DB_PASSWORD")),
+#         "HOST": os.getenv("DB_REPLICA_HOST"),
+#         "PORT": os.getenv("DB_REPLICA_PORT", "5432"),
+#         "OPTIONS": {
+#             "sslmode": DB_SSL_MODE,
+#         },
+#         "TEST": {
+#             # Point replica at default DB during test runs — no second DB needed.
+#             "MIRROR": "default",
+#         },
+#     }
+#     DATABASE_ROUTERS = ["config.db_router.ReplicaRouter"]
 
 AUTH_USER_MODEL = "accounts.User"
 
